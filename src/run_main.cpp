@@ -480,11 +480,17 @@ int main(int argc, char* argv[]) {
     bool asiEnabled = false;
     std::vector<std::filesystem::path> asiDirs;
     int timeoutSeconds = 0; // 0 = no timeout unless --timeout is given
+    std::string dxvkBackendName;
+    if (const char* envBackend = std::getenv("LINVX_DXVK_BACKEND")) {
+        if (envBackend[0] != '\0') {
+            dxvkBackendName = envBackend;
+        }
+    }
     std::string exeArg;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--help") {
-            std::cout << "usage: linvx [--execute] [--windowed] [--timeout SECONDS] [--asi] [--asi-dir DIR] <file.exe>\n"
+            std::cout << "usage: linvx [--execute] [--windowed] [--timeout SECONDS] [--asi] [--asi-dir DIR] [--dxvk-backend upstream|sarek] <file.exe>\n"
                          "Load a 32-bit PE executable (and sibling DLLs next to it),\n"
                          "apply relocations and bind imports. With --execute, run the\n"
                          "entry point on a dedicated thread with FS set to its TEB;\n"
@@ -493,7 +499,8 @@ int main(int argc, char* argv[]) {
                          "--windowed uses a normal resizable window instead.\n"
                          "--asi optionally loads *.asi plugins from the executable directory,\n"
                          "scripts/, plugins/, update/, and any extra --asi-dir directories.\n"
-                         "It also overlays read-only files from <exe dir>/update onto the game tree.\n";
+                         "It also overlays read-only files from <exe dir>/update onto the game tree.\n"
+                         "--dxvk-backend upstream|sarek selects the DXVK-native backend (default: upstream).\n";
             return 0;
         }
         if (arg == "--execute") {
@@ -505,10 +512,15 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--asi-dir" && i + 1 < argc) {
             asiEnabled = true;
             asiDirs.emplace_back(std::filesystem::absolute(argv[++i]));
+        } else if (arg == "--dxvk-backend" && i + 1 < argc) {
+            dxvkBackendName = argv[++i];
+        } else if (arg == "--dxvk-backend") {
+            std::cerr << "linvx: --dxvk-backend requires upstream or sarek\n";
+            return 2;
         } else if (arg == "--timeout" && i + 1 < argc) {
             timeoutSeconds = std::atoi(argv[++i]);
         } else if (exeArg.empty() && arg.rfind("--", 0) == 0) {
-            std::cerr << "usage: linvx [--execute] [--windowed] [--timeout SECONDS] [--asi] [--asi-dir DIR] <file.exe>\n";
+            std::cerr << "usage: linvx [--execute] [--windowed] [--timeout SECONDS] [--asi] [--asi-dir DIR] [--dxvk-backend upstream|sarek] <file.exe>\n";
             return 2;
         } else if (exeArg.empty()) {
             exeArg = arg;
@@ -520,6 +532,18 @@ int main(int argc, char* argv[]) {
     if (exeArg.empty()) {
         std::cerr << "usage: linvx [--execute] [--timeout SECONDS] <file.exe>\n";
         return 2;
+    }
+    linvx::win32::DxvkBackend dxvkBackend = linvx::win32::DxvkBackend::Upstream;
+    if (!dxvkBackendName.empty()) {
+        const std::string backendLower = lowerString(dxvkBackendName);
+        if (backendLower == "upstream") {
+            dxvkBackend = linvx::win32::DxvkBackend::Upstream;
+        } else if (backendLower == "sarek") {
+            dxvkBackend = linvx::win32::DxvkBackend::Sarek;
+        } else {
+            std::cerr << "linvx: unknown DXVK backend: " << dxvkBackendName << "\n";
+            return 2;
+        }
     }
 
     linvx::Loader loader(
@@ -543,6 +567,7 @@ int main(int argc, char* argv[]) {
         .useSdlWindows = execute,
         .windowed = windowed,
         .updateOverlay = asiEnabled,
+        .dxvkBackend = dxvkBackend,
     });
     std::error_code ec;
     std::filesystem::current_path(exePath.parent_path(), ec);

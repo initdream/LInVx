@@ -1,3 +1,6 @@
 [submodule "third_party/dxvk-native"]
 	path = third_party/dxvk-native
 	url = https://github.com/doitsujin/dxvk
+[submodule "third_party/dxvk-sarek"]
+	path = third_party/dxvk-sarek
+	url = https://github.com/zeyadadev/DXVK-Sarek.git

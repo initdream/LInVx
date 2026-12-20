@@ -41,6 +41,10 @@ std::filesystem::path exeDirectory() {
 }
 
 std::filesystem::path findLibraryFile(const std::string& fileName) {
+    const Context* ctx = contextPtr();
+    const bool sarek = ctx != nullptr && ctx->dxvkBackend == DxvkBackend::Sarek;
+    const char* variantDir = sarek ? "dxvk-sarek" : "dxvk-native";
+
     std::vector<std::filesystem::path> roots;
     if (const char* env = std::getenv("LINVX_DXVK_DIR")) {
         roots.emplace_back(env);
@@ -48,12 +52,13 @@ std::filesystem::path findLibraryFile(const std::string& fileName) {
     const std::filesystem::path exeDir = exeDirectory();
     std::error_code ec;
     const std::filesystem::path cwd = std::filesystem::current_path(ec);
-    roots.push_back(exeDir / "dxvk-native");
-    roots.push_back(exeDir / "build" / "dxvk-native");
+    roots.push_back(exeDir / variantDir);
+    roots.push_back(exeDir / "build" / variantDir);
     if (!cwd.empty()) {
-        roots.push_back(cwd / "build" / "dxvk-native");
-        roots.push_back(cwd / "dxvk-native");
+        roots.push_back(cwd / "build" / variantDir);
+        roots.push_back(cwd / variantDir);
     }
+    const std::vector<std::filesystem::path> recursiveRoots = roots;
     roots.push_back(exeDir);
 
     for (const auto& root : roots) {
@@ -66,8 +71,9 @@ std::filesystem::path findLibraryFile(const std::string& fileName) {
             return flat;
         }
     }
-    // Bounded recursive search under the most likely roots.
-    for (const auto& root : roots) {
+    // Bounded recursive search under the backend-specific roots only, so an
+    // unavailable backend cannot silently fall back to the other variant.
+    for (const auto& root : recursiveRoots) {
         if (!std::filesystem::is_directory(root, ec)) {
             continue;
         }
@@ -118,8 +124,15 @@ void* loadLibrary(const std::string& dllLower) {
     }
     const std::filesystem::path path = findLibraryFile(fileName);
     if (path.empty()) {
-        std::fprintf(stderr, "linvx: dxvk-native library %s not found (build it with scripts/build-dxvk-native.sh)\n",
-                     fileName);
+        const Context* ctx = contextPtr();
+        const bool sarek = ctx != nullptr && ctx->dxvkBackend == DxvkBackend::Sarek;
+        if (sarek) {
+            std::fprintf(stderr, "linvx: DXVK-Sarek library %s not found (build it with scripts/build-dxvk-native.sh sarek)\n",
+                         fileName);
+        } else {
+            std::fprintf(stderr, "linvx: DXVK-native library %s not found (build it with scripts/build-dxvk-native.sh upstream)\n",
+                         fileName);
+        }
         return nullptr;
     }
     // Upstream DXVK Native requires an explicit WSI backend at runtime even

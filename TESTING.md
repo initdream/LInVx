@@ -18,7 +18,7 @@ ctest --test-dir build --output-on-failure
 - `pe32dump_help`
 - `win32_smoke` (Win32 API, loader, WMI/OLEAUT32, DirectSound, heap, critical-section, and concurrency tests)
 
-If the DXVK libraries are not under `build/dxvk-native/lib/`, point LInVx at them with `LINVX_DXVK_DIR`.
+If the DXVK libraries are not under `build/dxvk-native/lib/`, point LInVx at them with `LINVX_DXVK_DIR`. The optional DXVK-Sarek backend is built with `./scripts/build-dxvk-native.sh sarek` and selected with `--dxvk-backend sarek` or `LINVX_DXVK_BACKEND=sarek`.
 
 For freeze/hang diagnostics, configure a separate build directory so the instrumentation stays out of normal runs:
 
@@ -99,7 +99,7 @@ GTA IV's benchmark is paced by the game's own frame limiter. Its timing code tar
 Requirements:
 
 - A working display for DXVK/SDL2 (the examples use `DISPLAY=:0.0`).
-- A built `build/linvx` and built DXVK-native libraries.
+- A built `build/linvx` and built DXVK-native libraries for the selected backend (`upstream` by default, or `sarek`).
 - The three game installations at known paths.
 - No other `linvx` process running.
 

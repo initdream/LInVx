@@ -1,0 +1,96 @@
+diff --git a/src/wsi/sdl2/wsi_window_sdl2.cpp b/src/wsi/sdl2/wsi_window_sdl2.cpp
+index 85413da..c288984 100644
+--- a/src/wsi/sdl2/wsi_window_sdl2.cpp
++++ b/src/wsi/sdl2/wsi_window_sdl2.cpp
+@@ -11,8 +11,15 @@
+ #include <windows.h>
+ #include <SDL_vulkan.h>
+ 
++#include <cstdlib>
++
+ namespace dxvk::wsi {
+ 
++  static bool forceWindowedMode() {
++    const char* value = std::getenv("LINVX_DXVK_WINDOWED");
++    return value != nullptr && value[0] != '\0' && value[0] != '0';
++  }
++
+   void Sdl2WsiDriver::getWindowSize(
+         HWND      hWindow,
+         uint32_t* pWidth,
+@@ -60,31 +67,12 @@ namespace dxvk::wsi {
+           HWND             hWindow,
+           DxvkWindowState* pState,
+     const WsiMode&         pMode) {
+-    const int32_t displayId    = fromHmonitor(hMonitor);
+-    SDL_Window* window         = fromHwnd(hWindow);
+-
+-    if (!isDisplayValid(displayId))
+-      return false;
+-
+-    SDL_DisplayMode wantedMode = { };
+-    wantedMode.w            = pMode.width;
+-    wantedMode.h            = pMode.height;
+-    wantedMode.refresh_rate = pMode.refreshRate.numerator != 0
+-      ? pMode.refreshRate.numerator / pMode.refreshRate.denominator
+-      : 0;
+-    // TODO: Implement lookup format for bitsPerPixel here.
+-
+-    SDL_DisplayMode mode = { };
+-    if (SDL_GetClosestDisplayMode(displayId, &wantedMode, &mode) == nullptr) {
+-      Logger::err(str::format("SDL2 WSI: setWindowMode: SDL_GetClosestDisplayMode: ", SDL_GetError()));
+-      return false;
+-    }
+-
+-    if (SDL_SetWindowDisplayMode(window, &mode) != 0) {
+-      Logger::err(str::format("SDL2 WSI: setWindowMode: SDL_SetWindowDisplayMode: ", SDL_GetError()));
+-      return false;
+-    }
+-
++    (void)hMonitor;
++    (void)hWindow;
++    (void)pState;
++    (void)pMode;
++    // LInVx runs fullscreen as borderless desktop fullscreen, and --windowed
++    // keeps a normal window. Never change the host display mode.
+     return true;
+   }
+ 
+@@ -95,19 +83,14 @@ namespace dxvk::wsi {
+           HWND             hWindow,
+           DxvkWindowState* pState,
+           bool             ModeSwitch) {
+-    const int32_t displayId    = fromHmonitor(hMonitor);
+-    SDL_Window* window         = fromHwnd(hWindow);
++    (void)hMonitor;
++    (void)pState;
++    (void)ModeSwitch;
++    if (forceWindowedMode())
++      return true;
+ 
+-    if (!isDisplayValid(displayId))
+-      return false;
+-
+-    uint32_t flags = ModeSwitch
+-        ? SDL_WINDOW_FULLSCREEN
+-        : SDL_WINDOW_FULLSCREEN_DESKTOP;
+-    
+-    // TODO: Set this on the correct monitor.
+-    // Docs aren't clear on this...
+-    if (SDL_SetWindowFullscreen(window, flags) != 0) {
++    SDL_Window* window = fromHwnd(hWindow);
++    if (SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP) != 0) {
+       Logger::err(str::format("SDL2 WSI: enterFullscreenMode: SDL_SetWindowFullscreen: ", SDL_GetError()));
+       return false;
+     }
+@@ -119,6 +102,10 @@ namespace dxvk::wsi {
+   bool Sdl2WsiDriver::leaveFullscreenMode(
+           HWND             hWindow,
+           DxvkWindowState* pState) {
++    (void)pState;
++    if (forceWindowedMode())
++      return true;
++
+     SDL_Window* window = fromHwnd(hWindow);
+ 
+     if (SDL_SetWindowFullscreen(window, 0) != 0) {

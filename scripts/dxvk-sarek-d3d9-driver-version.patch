@@ -1,0 +1,23 @@
+diff --git a/src/d3d9/d3d9_adapter.cpp b/src/d3d9/d3d9_adapter.cpp
+index 945804b..c279d17 100644
+--- a/src/d3d9/d3d9_adapter.cpp
++++ b/src/d3d9/d3d9_adapter.cpp
+@@ -86,7 +86,17 @@ namespace dxvk {
+     pIdentifier->Revision               = 0;
+     pIdentifier->SubSysId               = 0;
+     pIdentifier->WHQLLevel              = m_parent->IsExtended() ? 1 : 0; // This doesn't check with the driver on Direct3D9Ex and is always 1.
+-    pIdentifier->DriverVersion.QuadPart = INT64_MAX;
++    // LINVX_D3D9_DRIVER_VERSION: report the decoded Vulkan driver version
++    // instead of INT64_MAX (which Windows titles display as 65535.65535...).
++    auto driverInfo = m_adapter->info();
++    Version driverVersion = DxvkDeviceCapabilities::decodeDriverVersion(
++      driverInfo.driverId, driverInfo.driverVersion);
++    std::uint64_t version = (std::uint64_t(driverVersion.major() & 0xffffu) << 48)
++                          | (std::uint64_t(driverVersion.minor() & 0xffffu) << 32)
++                          | (std::uint64_t(driverVersion.patch() & 0xffffu) << 16);
++    if (version == 0)
++      version = (3ull << 48) | (2ull << 32) | (1ull << 16);
++    pIdentifier->DriverVersion.QuadPart = static_cast<LONGLONG>(version);
+ 
+     return D3D_OK;
+   }

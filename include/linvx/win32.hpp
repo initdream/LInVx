@@ -10,6 +10,11 @@
 
 namespace linvx::win32 {
 
+enum class DxvkBackend {
+    Upstream,
+    Sarek,
+};
+
 struct Context {
     Loader* loader = nullptr;
     std::filesystem::path exePath;
@@ -18,6 +23,7 @@ struct Context {
     bool useSdlWindows = false; // CreateWindowEx makes a real SDL window (HWND)
     bool windowed = false; // --windowed: normal SDL window instead of borderless desktop fullscreen
     bool updateOverlay = false; // serve read-only files from <exe dir>/update over the game tree
+    DxvkBackend dxvkBackend = DxvkBackend::Upstream;
 };
 
 void init(Context context);
