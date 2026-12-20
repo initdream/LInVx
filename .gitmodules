@@ -1,0 +1,3 @@
+[submodule "third_party/dxvk-native"]
+	path = third_party/dxvk-native
+	url = https://github.com/doitsujin/dxvk
