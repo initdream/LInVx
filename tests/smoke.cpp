@@ -227,6 +227,7 @@ static int failures = 0;
 int main() {
     using namespace linvx;
 
+    const std::string expectedInstallFolder = std::filesystem::current_path().string();
     win32::init(win32::Context{.loader = nullptr, .exePath = "smoke.exe", .commandLine = "smoke.exe"});
     win32::initProcess();
     g_mainTeb = win32::currentTeb();
@@ -1217,6 +1218,19 @@ int main() {
         void* missing = nullptr;
         CHECK(RegOpenKeyExA(hklm, "SOFTWARE\\NoSuchKey\\Ever", 0, 0, &missing) == 2 &&
               missing == nullptr);
+        void* eflcKey = nullptr;
+        CHECK(RegOpenKeyExA(hklm, "SOFTWARE\\Rockstar Games\\EFLC", 0, 0, &eflcKey) == 0 &&
+              eflcKey != nullptr);
+        if (eflcKey != nullptr) {
+            char installFolder[1024]{};
+            DWORD folderType = 0, folderSize = sizeof(installFolder);
+            CHECK(RegQueryValueExA(eflcKey, "InstallFolder", nullptr, &folderType,
+                                   reinterpret_cast<unsigned char*>(installFolder),
+                                   &folderSize) == 0 &&
+                  folderType == 1 &&
+                  std::string(installFolder) == expectedInstallFolder);
+            CHECK(RegCloseKey(eflcKey) == 0);
+        }
 
         // WinTrust reports a successful trust result.
         ImportFunction wtFn;

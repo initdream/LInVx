@@ -2,7 +2,7 @@
 
 This document covers native tests, manual game checks, and automatic GTA IV benchmark runs. See [README.md](README.md) for build prerequisites and general usage.
 
-The reference workloads are the official unmodified GTA IV releases 1.0.0.0, 1.0.4.0, and 1.0.7.0.
+The reference workloads are the official unmodified GTA IV releases 1.0.0.0, 1.0.4.0, and 1.0.7.0, plus vanilla Episodes from Liberty City (EFLC) 1.1.2.0.
 
 ## Build and native tests
 
@@ -47,6 +47,8 @@ Execute the game:
 DISPLAY=:0.0 ./build/linvx --execute /path/to/GTAIV.exe
 ```
 
+EFLC launches the same way with `/path/to/EFLC.exe`; LInVx seeds its `InstallFolder` registry key from the executable directory.
+
 Useful LInVx options (these go **before** the executable path):
 
 | Option | Purpose |
@@ -77,6 +79,8 @@ Benchmark results are written to:
 
 ```text
 ~/Documents/Rockstar Games/GTA IV/Benchmarks/Benchmark*.txt
+~/Documents/Rockstar Games/TLaD/Benchmarks/Benchmark*.txt   # EFLC -benchmark 1
+~/Documents/Rockstar Games/TBoGT/Benchmarks/Benchmark*.txt  # EFLC -benchmark 2
 ```
 
 DXVK logs (`linvx_d3d9.log`, `linvx_dxgi.log`) are written in the game executable's directory.
@@ -112,7 +116,7 @@ pkill -9 -x linvx 2>/dev/null || true
 DISPLAY=:0.0 timeout -s KILL 180 ./build/linvx --execute /path/to/GTAIV.exe -benchmark
 ```
 
-`-benchmark` makes the game run the benchmark immediately and exit after writing its result. A passing run exits with status `0`, contains no `linvx: fault` line, and creates a new file under `~/Documents/Rockstar Games/GTA IV/Benchmarks/`.
+`-benchmark` makes GTA IV run the benchmark immediately and exit after writing its result. For EFLC, pass `-benchmark 1` for The Lost and Damned or `-benchmark 2` for The Ballad of Gay Tony. A passing run exits with status `0`, contains no `linvx: fault` line, and creates a new benchmark file in the corresponding `Benchmarks/` directory.
 
 ### Loop over all three versions
 
@@ -312,6 +316,105 @@ Summary of differences:
 |---|---|:---:|:---:|:---:|
 | `-d3dmt` | Allow D3D device to be initialized in multithreaded mode (PC only) | — | — | — |
 | `-d3dst` | Allow D3D device to be initialized in single-threaded mode (PC only) | — | — | — |
+
+## EFLC command-line reference
+
+These are **title arguments**, not LInVx options. Pass them after the executable path when launching through LInVx:
+
+```sh
+DISPLAY=:0.0 ./build/linvx --execute /path/to/EFLC.exe [options...]
+```
+
+### Listing options with `-help`
+
+`EFLC.exe -help` exits immediately with status `0`. EFLC routes its usage text through `MessageBoxA`, which LInVx logs as `linvx: MessageBoxA: Commandline Arguments: ...`, so capture stdout and stderr together:
+
+```sh
+DISPLAY=:0.0 ./build/linvx --execute /path/to/EFLC.exe -help >eflc-help.log 2>&1
+```
+
+The categories and descriptions below match EFLC 1.1.2.0's `-help` output. `-benchmark` accepts an episode number: `-benchmark 1` runs The Lost and Damned and `-benchmark 2` runs The Ballad of Gay Tony.
+
+### [ Global ]
+
+| Option | Description |
+|---|---|
+| `-adapter` | Use the specified screen adapter number (zero-based) |
+| `-disableimposters` | Turn off imposter rendering for vehicles |
+| `-noBlockOnLostFocus` | Don't block the window update when it loses focus |
+
+### [AUDIO]
+
+| Option | Description |
+|---|---|
+| `-fullspecaudio` | Force high-end CPU audio footprint |
+| `-minspecaudio` | Force low-end CPU audio footprint |
+
+### [GLOBAL]
+
+| Option | Description |
+|---|---|
+| `-benchmark` | Determines if we run the benchmark immediately |
+| `-safemode` | Sets graphics setting to lowest setting |
+
+### [GRAPHICS]
+
+| Option | Description |
+|---|---|
+| `-forcehighqualitymirrors` | Enable 64-bit mirrors |
+| `-forcer2vb` | Force r2vb |
+| `-frameLimit` | Number of frames to limit game to |
+| `-framelockinwindow` | Force framelock to work even in a window (works best with 60Hz monitor refresh) |
+| `-fullscreen` | Force fullscreen mode |
+| `-gpucount` | Lets you manually set the GPU count if query fails |
+| `-height` | Set height of main render window (default is 480) |
+| `-managed` | Use D3D runtime managed resources |
+| `-nominimize` | Disables the ability to restore the game from minimize and changing resolutions — reduces system memory footprint |
+| `-norestrictions` | Do not limit graphics settings |
+| `-noswapdelay` | Disable sleep delay before Present (disable fix for hard Present stalls) |
+| `-novblank` | Disable wait for vblank |
+| `-refreshrate` | Set refresh rate of main render window |
+| `-stereo` | Set game to support stereo rendering mode |
+| `-unmanaged` | Use application managed resources |
+| `-width` | Set width of main render window (default is 640) |
+| `-windowed` | Force windowed mode |
+
+### [INPUT]
+
+| Option | Description |
+|---|---|
+| `-usedirectinput` | Allow DirectInput alongside XInput support |
+
+### [MEMORY]
+
+| Option | Description |
+|---|---|
+| `-availablevidmem` | Percentage of available video memory |
+| `-memrestrict` | Set the restriction on the amount of available memory for managed resources |
+| `-no_3GB` | Disable 32-bit OS with /3GB |
+| `-nomemrestrict` | Do not restrict the amount of available memory for managed resources |
+| `-noprecache` | Do not precache resources |
+| `-percentvidmem` | Percentage of video memory to make available to GTA |
+| `-reserve` | Amount of memory to set aside for other applications |
+| `-reservedApp` | Amount of memory to leave available within application space |
+
+### [QUALITY SETTINGS]
+
+| Option | Description |
+|---|---|
+| `-autoconfig` | Automatically adjust quality setting to maintain desired frame rate (15–120) |
+| `-detailquality` | Set detail distance (0–99) |
+| `-renderquality` | Set anisotropic filtering (0–4) |
+| `-shadowdensity` | Set the number of lights that cast shadows |
+| `-shadowquality` | Set the shadow quality (0–4) |
+| `-texturequality` | Set texture quality (0–2) |
+| `-viewdistance` | Set LOD view distance (0–99) |
+
+### [TIME]
+
+| Option | Description |
+|---|---|
+| `-notimefix` | Disable Time Fix |
 
 ## Failure diagnostics
 

@@ -736,20 +736,24 @@ void seedInstallRegistry(const std::string& exeDir) {
         setString("ProductId", "00371-000-0000000-00000");
     }
 
-    const std::string key = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Rockstar Games\\Grand Theft Auto IV";
     std::lock_guard lock(g_mu);
-    ensureKeyExists(key);
-    auto& values = g_values[lower(key)];
-    const auto setString = [&](const std::string& name, const std::string& text) {
-        RegValue value;
-        value.type = 1; // REG_SZ
-        value.data.assign(text.begin(), text.end());
-        value.data.push_back(0);
-        values[lower(name)] = std::move(value);
+    const auto seedGame = [&](const std::string& key, const std::string& launcherName) {
+        ensureKeyExists(key);
+        auto& values = g_values[lower(key)];
+        const auto setString = [&](const std::string& name, const std::string& text) {
+            RegValue value;
+            value.type = 1; // REG_SZ
+            value.data.assign(text.begin(), text.end());
+            value.data.push_back(0);
+            values[lower(name)] = std::move(value);
+        };
+        setString("InstallFolder", exeDir);
+        setString(launcherName, exeDir + "/" + launcherName);
+        setString("InstallLang", "english");
     };
-    setString("InstallFolder", exeDir);
-    setString("LaunchGTAIV.exe", exeDir + "/LaunchGTAIV.exe");
-    setString("InstallLang", "english");
+    seedGame("HKEY_LOCAL_MACHINE\\SOFTWARE\\Rockstar Games\\Grand Theft Auto IV",
+             "LaunchGTAIV.exe");
+    seedGame("HKEY_LOCAL_MACHINE\\SOFTWARE\\Rockstar Games\\EFLC", "LaunchEFLC.exe");
 }
 
 void* resolveAdvapi32(const ImportFunction& function) {

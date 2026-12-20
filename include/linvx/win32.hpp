@@ -112,8 +112,8 @@ void* resolveDdraw(const ImportFunction& function);
 void* resolvePowrprof(const ImportFunction& function);
 // DINPUT8 input (dinput8.cpp): fake DirectInput COM objects.
 void* resolveDinput8(const ImportFunction& function);
-// Populates HKLM\SOFTWARE\Rockstar Games\Grand Theft Auto IV install values
-// (InstallFolder, LaunchGTAIV.exe) under exeDir.
+// Populates HKLM\SOFTWARE\Rockstar Games\Grand Theft Auto IV and EFLC install
+// values (InstallFolder, launcher path) under exeDir.
 void seedInstallRegistry(const std::string& exeDir);
 
 // Synthetic SMS window used to answer the title's in-process SMS messages.
