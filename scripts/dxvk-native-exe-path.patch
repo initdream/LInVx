@@ -1,0 +1,56 @@
+diff --git a/src/dxvk/dxvk_shader_cache.cpp b/src/dxvk/dxvk_shader_cache.cpp
+index 7d5ff3c2..6c65c73a 100644
+--- a/src/dxvk/dxvk_shader_cache.cpp
++++ b/src/dxvk/dxvk_shader_cache.cpp
+@@ -645,10 +645,10 @@ namespace dxvk {
+     if (exePath.empty())
+       return FilePaths();
+ 
+-    size_t pathStart = exePath.find_last_of(env::PlatformDirSlash);
++    size_t pathStart = exePath.find_last_of("/\\");
+ 
+     if (pathStart != std::string::npos)
+-      pathStart = exePath.find_last_of(env::PlatformDirSlash, pathStart);
++      pathStart = exePath.find_last_of("/\\", pathStart);
+ 
+     if (pathStart == std::string::npos)
+       pathStart = 0u;
+diff --git a/src/util/util_env.cpp b/src/util/util_env.cpp
+index e3a82f2b..45b24619 100644
+--- a/src/util/util_env.cpp
++++ b/src/util/util_env.cpp
+@@ -67,7 +67,7 @@ namespace dxvk::env {
+ 
+   std::string getExeName() {
+     std::string fullPath = getExePath();
+-    auto n = fullPath.find_last_of(env::PlatformDirSlash);
++    auto n = fullPath.find_last_of("/\\");
+     
+     return (n != std::string::npos)
+       ? fullPath.substr(n + 1)
+@@ -77,18 +77,23 @@ namespace dxvk::env {
+ 
+   std::string getExeBaseName() {
+     auto exeName = getExeName();
+-#ifdef _WIN32
+     auto extp = matchFileExtension(exeName, "exe");
+ 
+     if (extp != std::string::npos)
+       exeName.erase(extp);
+-#endif
+ 
+     return exeName;
+   }
+ 
+ 
+   std::string getExePath() {
++    // LInVx loads a PE image in a host process whose /proc/self/exe is the
++    // LInVx launcher, so allow the loader to supply the guest executable path.
++    const char* overridePath = std::getenv("LINVX_DXVK_EXE_PATH");
++
++    if (overridePath && *overridePath)
++      return overridePath;
++
+ #if defined(_WIN32)
+     std::vector<WCHAR> exePath;
+     exePath.resize(MAX_PATH + 1);

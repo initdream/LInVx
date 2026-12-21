@@ -31,6 +31,19 @@ std::string basenameLower(std::string_view path) {
     return lower(slash == std::string_view::npos ? path : path.substr(slash + 1));
 }
 
+std::string windowsStylePath(const std::filesystem::path& path) {
+    std::string out = path.lexically_normal().generic_string();
+    for (char& c : out) {
+        if (c == '/') {
+            c = '\\';
+        }
+    }
+    if (!out.empty() && out[0] == '\\') {
+        out.insert(0, "Z:");
+    }
+    return out;
+}
+
 std::filesystem::path exeDirectory() {
     std::error_code ec;
     const std::filesystem::path self = std::filesystem::read_symlink("/proc/self/exe", ec);
@@ -135,12 +148,25 @@ void* loadLibrary(const std::string& dllLower) {
         }
         return nullptr;
     }
+    // DXVK-native normally derives the application identity from
+    // /proc/self/exe, which is the LInVx host binary rather than the loaded
+    // PE. Pass the guest executable as a Windows-style path so built-in game
+    // profiles, [<exe>] config sections, Vulkan app naming and shader-cache
+    // identity all match the title.
+    const Context* ctx = contextPtr();
+    if (ctx != nullptr && !ctx->exePath.empty()) {
+        const std::string exePath = windowsStylePath(ctx->exePath);
+        if (!exePath.empty()) {
+            ::setenv("LINVX_DXVK_EXE_PATH", exePath.c_str(), 1);
+        }
+    } else {
+        ::unsetenv("LINVX_DXVK_EXE_PATH");
+    }
     // Upstream DXVK Native requires an explicit WSI backend at runtime even
     // when only one WSI was compiled in. LInVx presents SDL2 windows as HWNDs.
     if (std::getenv("DXVK_WSI_DRIVER") == nullptr) {
         ::setenv("DXVK_WSI_DRIVER", "SDL2", 1);
     }
-    const Context* ctx = contextPtr();
     if (ctx != nullptr && ctx->windowed) {
         ::setenv("LINVX_DXVK_WINDOWED", "1", 1);
     } else {

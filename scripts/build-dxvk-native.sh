@@ -97,6 +97,8 @@ build_upstream() {
     "src/wsi/sdl2/wsi_window_sdl2.cpp" "LINVX_DXVK_WINDOWED"
   apply_patch_once "$src" "$root/scripts/dxvk-native-d3d9-driver-version.patch" \
     "src/d3d9/d3d9_adapter.cpp" "LINVX_D3D9_DRIVER_VERSION"
+  apply_patch_once "$src" "$root/scripts/dxvk-native-exe-path.patch" \
+    "src/util/util_env.cpp" "LINVX_DXVK_EXE_PATH"
 
   build_backend "DXVK-native" "$src" "$root/build/dxvk-native-build" "$root/build/dxvk-native" \
     -Dnative_sdl2=enabled -Dnative_sdl3=disabled -Dnative_glfw=disabled \
@@ -111,6 +113,8 @@ build_sarek() {
     "src/wsi/sdl2/wsi_window_sdl2.cpp" "LINVX_DXVK_WINDOWED"
   apply_patch_once "$src" "$root/scripts/dxvk-sarek-d3d9-driver-version.patch" \
     "src/d3d9/d3d9_adapter.cpp" "LINVX_D3D9_DRIVER_VERSION"
+  apply_patch_once "$src" "$root/scripts/dxvk-sarek-exe-path.patch" \
+    "src/util/util_env.cpp" "LINVX_DXVK_EXE_PATH"
 
   build_backend "DXVK-Sarek" "$src" "$root/build/dxvk-sarek-build" "$root/build/dxvk-sarek" \
     -Dnative_sdl2=enabled -Dnative_sdl3=disabled -Dnative_glfw=disabled
