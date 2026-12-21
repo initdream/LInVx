@@ -12,6 +12,7 @@
 #include <vector>
 
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -71,7 +72,7 @@ void linkTail(ListEntry32* head, ListEntry32* node) {
 
 void addLdrEntry(void* base, void* entryPoint, std::uint32_t sizeOfImage,
                  const std::string& fullPath, const std::string& baseName, bool isMain,
-                 bool inInitializationOrder) {
+                 bool inInitializationOrder, bool hasTls = false) {
     if (g_ldr == nullptr || base == nullptr || !g_ldrBases.insert(base).second) {
         return;
     }
@@ -93,6 +94,7 @@ void addLdrEntry(void* base, void* entryPoint, std::uint32_t sizeOfImage,
         (holder->baseName.size() + 1) * sizeof(char16_t));
     entry.baseDllName.buffer = reinterpret_cast<std::uint16_t*>(holder->baseName.data());
     entry.loadCount = isMain ? 0xffffu : 1u;
+    entry.tlsIndex = hasTls ? 0xffffu : 0u;
     linkTail(&g_ldr->inLoadOrderModuleList, &entry.inLoadOrderLinks);
     linkTail(&g_ldr->inMemoryOrderModuleList, &entry.inMemoryOrderLinks);
     if (inInitializationOrder) {
@@ -134,7 +136,7 @@ std::u16string toWide(const std::string& text) {
 
 std::uint8_t* allocateTlsBlock(const TlsModule& module) {
     auto* block = new std::uint8_t[std::max<std::size_t>(module.totalSize, 1)]();
-    if (module.templateSize > 0) {
+    if (module.templateSize > 0 && module.image != nullptr) {
         const std::uint8_t* src = reinterpret_cast<const std::uint8_t*>(
             module.image->atRva(module.templateRva));
         if (src != nullptr) {
@@ -154,7 +156,9 @@ bool registerTlsModuleLocked(const LoadedImage& image, bool existingThreads) {
         }
     }
     const TlsInfo& tls = *image.info.tls;
-    if (tls.startAddressOfRawData == 0 || tls.endAddressOfRawData <= tls.startAddressOfRawData) {
+    const bool hasRaw =
+        tls.startAddressOfRawData != 0 && tls.endAddressOfRawData > tls.startAddressOfRawData;
+    if (!hasRaw && tls.sizeOfZeroFill == 0 && tls.callbackRvas.empty()) {
         return false;
     }
     constexpr std::size_t kSlots = 1024;
@@ -164,9 +168,9 @@ bool registerTlsModuleLocked(const LoadedImage& image, bool existingThreads) {
     TlsModule module;
     module.image = &image;
     module.index = static_cast<std::uint32_t>(g_tlsModules.size());
-    module.templateSize = tls.endAddressOfRawData - tls.startAddressOfRawData;
+    module.templateSize = hasRaw ? (tls.endAddressOfRawData - tls.startAddressOfRawData) : 0;
     module.totalSize = module.templateSize + tls.sizeOfZeroFill;
-    module.templateRva = tls.startAddressOfRawData - image.info.imageBase;
+    module.templateRva = hasRaw ? (tls.startAddressOfRawData - image.info.imageBase) : 0;
     // The loader writes the module's TLS index where the TLS directory
     // points (AddressOfIndex), exactly like the Windows loader.
     if (tls.addressOfIndex != 0) {
@@ -293,6 +297,8 @@ void endWinThread(Teb32* teb) {
     if (teb == nullptr) {
         return;
     }
+    // Run FLS callbacks while this thread still has its TEB/TLS state.
+    runThreadFlsCleanup();
     if (g_currentTeb == teb) {
         g_currentTeb = nullptr;
     }
@@ -303,8 +309,30 @@ void endWinThread(Teb32* teb) {
 Teb32* currentTeb() { return g_currentTeb; }
 Peb32* processEnvironmentBlock() { return g_peb; }
 
+std::vector<std::pair<std::uint32_t, std::uint32_t>> snapshotThreadTlsWord70(
+    std::uint32_t moduleIndex) {
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> out;
+    std::lock_guard lock(g_tlsMu);
+    out.reserve(g_threadBlocks.size());
+    for (const auto& entry : g_threadBlocks) {
+        const Teb32* teb = entry.first;
+        std::uint32_t value = 0;
+        if (teb->threadLocalStoragePointer != nullptr) {
+            if (void* block = teb->threadLocalStoragePointer[moduleIndex]; block != nullptr) {
+                std::memcpy(&value, static_cast<const std::uint8_t*>(block) + 0x70, sizeof(value));
+            }
+        }
+        out.emplace_back(teb->clientId.uniqueThread, value);
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
 void initProcess() {
     std::call_once(g_processOnce, [] {
+        // Make timer/sleep resolution match the console timer cadence used by
+        // Windows titles; threads created later inherit this slack.
+        (void)::prctl(PR_SET_TIMERSLACK, 50'000UL, 0, 0, 0);
         Context* ctx = contextPtr();
 
         auto* params = static_cast<UserProcessParameters32*>(std::calloc(1, sizeof(UserProcessParameters32)));
@@ -370,7 +398,8 @@ void initProcess() {
                             ? mainImage.atRva(mainImage.info.entryPointRva)
                             : nullptr,
                         static_cast<std::uint32_t>(mainImage.info.sizeOfImage),
-                        mainImage.path.string(), mainImage.path.filename().string(), true, false);
+                        mainImage.path.string(), mainImage.path.filename().string(), true, false,
+                        mainImage.info.tls.has_value());
         }
         for (std::string_view systemDll :
              {"ntdll.dll", "kernel32.dll", "kernelbase.dll", "user32.dll", "gdi32.dll",
@@ -410,9 +439,44 @@ void notifyModuleLoaded(const LoadedImage& image) {
     addLdrEntry(image.base,
                 image.info.entryPointRva != 0 ? image.atRva(image.info.entryPointRva) : nullptr,
                 static_cast<std::uint32_t>(image.info.sizeOfImage), image.path.string(),
-                image.path.filename().string(), isMain, !isMain);
+                image.path.filename().string(), isMain, !isMain,
+                image.info.tls.has_value());
     std::lock_guard lock(g_tlsMu);
     (void)registerTlsModuleLocked(image, true);
+}
+
+void forgetModule(const LoadedImage& image) {
+    if (g_ldr != nullptr) {
+        auto unlink = [](ListEntry32* node) {
+            if (node != nullptr && node->flink != nullptr && node->blink != nullptr &&
+                node->flink != node) {
+                node->blink->flink = node->flink;
+                node->flink->blink = node->blink;
+            }
+            if (node != nullptr) {
+                node->flink = node;
+                node->blink = node;
+            }
+        };
+        for (auto it = g_ldrEntries.begin(); it != g_ldrEntries.end(); ++it) {
+            if ((*it)->entry.dllBase == image.base) {
+                unlink(&(*it)->entry.inLoadOrderLinks);
+                unlink(&(*it)->entry.inMemoryOrderLinks);
+                unlink(&(*it)->entry.inInitializationOrderLinks);
+                g_ldrBases.erase(image.base);
+                g_ldrEntries.erase(it);
+                break;
+            }
+        }
+    }
+    std::lock_guard lock(g_tlsMu);
+    for (TlsModule& module : g_tlsModules) {
+        if (module.image == &image) {
+            module.image = nullptr;
+            module.templateSize = 0;
+            module.templateRva = 0;
+        }
+    }
 }
 
 } // namespace linvx::win32

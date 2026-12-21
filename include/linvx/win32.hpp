@@ -7,6 +7,8 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace linvx::win32 {
 
@@ -283,11 +285,15 @@ static_assert(offsetof(LdrDataTableEntry32, tlsIndex) == 0x3A);
 // after each image is mapped, linked and before DllMain runs. Does nothing
 // before initProcess() has created the PEB.
 void notifyModuleLoaded(const LoadedImage& image);
+void forgetModule(const LoadedImage& image);
 
 // Build PEB + main-thread TEB and register TLS modules from the loaded
 // images (writing each module's TLS index where its TLS directory points).
 // Call after Loader::load. Safe to call once.
 void initProcess();
+void runThreadFlsCleanup();
+// Bias the calling thread toward low latency with a short Linux fair slice.
+void preferCurrentThreadLatency();
 
 // Builds a TEB for the current thread. top/limit of 0 means "discover the
 // host stack bounds" (used for the host main thread).
@@ -308,6 +314,11 @@ TitleStack allocateTitleStack(std::size_t requestedBytes);
 
 Teb32* currentTeb();
 Peb32* processEnvironmentBlock();
+
+// Read-only diagnostic snapshot of a per-thread TLS word at offset 0x70
+// for every live TEB, paired with the Windows thread id.
+std::vector<std::pair<std::uint32_t, std::uint32_t>> snapshotThreadTlsWord70(
+    std::uint32_t moduleIndex);
 
 struct HostDisplayMode {
     int width = 0;

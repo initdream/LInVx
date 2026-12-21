@@ -131,6 +131,7 @@ struct FakeCom {
     std::vector<unsigned char> format; // copied WAVEFORMATEX
     DWORD playCursor = 0;
     DWORD writeCursor = 0;
+    double playPosFrames = 0.0;
     DWORD status = 0;
     LONG volume = 0;
     // Linear playback gain in Q15 (32768 == unity), updated on volume changes
@@ -410,18 +411,35 @@ bool openAudioLocked(FakeCom* self) {
         }
         return false;
     }
+    // Open the device at its native 48 kHz stereo rate and resample the
+    // title's buffer ourselves. Letting SDL/PipeWire resample a 44.1 kHz
+    // callback stream produces uneven callback delivery and crackle.
+    DWORD requestedRate = 48000;
+    if (const char* env = std::getenv("LINVX_AUDIO_RATE"); env != nullptr && *env != '\0') {
+        const unsigned long parsed = std::strtoul(env, nullptr, 0);
+        if (parsed >= 8000 && parsed <= 192000) requestedRate = static_cast<DWORD>(parsed);
+    }
     SDL_AudioSpec want{};
-    want.freq = static_cast<int>(self->sampleRate);
+    want.freq = static_cast<int>(requestedRate);
     want.format = AUDIO_S16LSB;
-    want.channels = self->numChannels;
+    want.channels = 2;
     want.samples = 512;
     want.callback = &audioCallback;
     want.userdata = nullptr;
     SDL_AudioSpec have{};
-    SDL_AudioDeviceID dev = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
+    SDL_AudioDeviceID dev = SDL_OpenAudioDevice(
+        nullptr, 0, &want, &have, SDL_AUDIO_ALLOW_FREQUENCY_CHANGE);
     if (dev == 0) {
         if (traceEnabled()) {
             std::fprintf(stderr, "linvx: SDL_OpenAudioDevice failed: %s\n", SDL_GetError());
+        }
+        return false;
+    }
+    if (have.channels != 2) {
+        SDL_CloseAudioDevice(dev);
+        if (traceEnabled()) {
+            std::fprintf(stderr, "linvx: SDL audio opened with %u channels; expected stereo\n",
+                         have.channels);
         }
         return false;
     }
@@ -444,6 +462,8 @@ bool openAudioLocked(FakeCom* self) {
 #ifdef LINVX_HAVE_SDL2
 void SDLCALL audioCallback(void*, Uint8* stream, int len) {
     if (len <= 0) return;
+    static std::once_flag latencyOnce;
+    std::call_once(latencyOnce, [] { preferCurrentThreadLatency(); });
     if (traceAudioCall(g_traceCallback, 8)) {
         std::fprintf(stderr, "linvx: SDL audio callback len=%d channels=%u rate=%u playing=%zu\n",
                      len, g_audioChannels, g_audioRate, g_buffers.size());
@@ -476,119 +496,160 @@ void SDLCALL audioCallback(void*, Uint8* stream, int len) {
                 (self->status & kDsStatusPlaying) == 0) {
                 continue;
             }
-            if (self->bitsPerSample != 16 || self->sampleRate != g_audioRate ||
-                self->numChannels != g_audioChannels) {
+            if (self->bitsPerSample != 16 || self->numChannels == 0 ||
+                self->numChannels > 2 || self->sampleRate == 0) {
                 continue;
             }
             const DWORD size = bufferSizeLocked(self);
             const DWORD bytesPerFrame = static_cast<DWORD>(self->numChannels) * 2u;
             if (size < bytesPerFrame || self->storage.size() < size) continue;
-            DWORD cursor = self->playCursor;
-            if (cursor + bytesPerFrame > size) cursor = 0;
+            const std::size_t totalFrames = size / bytesPerFrame;
+            if (totalFrames == 0) continue;
             const bool looping = (self->status & kDsStatusLooping) != 0;
+            const std::size_t sourceRate =
+                self->frequency >= 100 && self->frequency <= 200000
+                    ? static_cast<std::size_t>(self->frequency)
+                    : static_cast<std::size_t>(self->sampleRate);
+            const double step = static_cast<double>(sourceRate) /
+                                static_cast<double>(g_audioRate);
+            if (!(step > 0.0) || !std::isfinite(step)) continue;
             const std::int32_t gain = self->gainQ15;
             const unsigned char* const data = self->storage.data();
-            const auto loadSample = [](const unsigned char* p) -> std::int16_t {
-                return static_cast<std::int16_t>(
-                    static_cast<std::uint16_t>(p[0]) |
-                    static_cast<std::uint16_t>(static_cast<std::uint16_t>(p[1]) << 8));
+            const auto loadRawSample = [&](std::size_t frame, std::uint32_t channel) -> std::int16_t {
+                const unsigned char* p = data + frame * bytesPerFrame + channel * 2u;
+                return static_cast<std::int16_t>(static_cast<std::uint16_t>(p[0]) |
+                                                 (static_cast<std::uint16_t>(p[1]) << 8));
             };
-            bool stopped = false;
-            const bool captureThis = dumpActive && captureSource == nullptr;
-            if (captureThis) {
-                captureSource = self;
-                captureStart = cursor;
+            const auto sampleAt = [&](long long frame, std::uint32_t channel) -> float {
+                long long f = frame;
+                if (looping) {
+                    f %= static_cast<long long>(totalFrames);
+                    if (f < 0) f += static_cast<long long>(totalFrames);
+                } else {
+                    if (f < 0) f = 0;
+                    if (f >= static_cast<long long>(totalFrames)) {
+                        f = static_cast<long long>(totalFrames) - 1;
+                    }
+                }
+                return static_cast<float>(loadRawSample(static_cast<std::size_t>(f), channel));
+            };
+            const auto interpolate = [&](double pos, std::uint32_t channel) -> float {
+                const long long base = static_cast<long long>(std::floor(pos));
+                const float t = static_cast<float>(pos - static_cast<double>(base));
+                if (t == 0.0f) return sampleAt(base, channel);
+                // Catmull-Rom cubic interpolation: smooth enough to avoid
+                // audible artifacts on 44.1 -> 48 kHz conversion.
+                const float y0 = sampleAt(base - 1, channel);
+                const float y1 = sampleAt(base, channel);
+                const float y2 = sampleAt(base + 1, channel);
+                const float y3 = sampleAt(base + 2, channel);
+                const float a = -0.5f * y0 + 1.5f * y1 - 1.5f * y2 + 0.5f * y3;
+                const float b = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+                const float c = -0.5f * y0 + 0.5f * y2;
+                return ((a * t + b) * t + c) * t + y1;
+            };
+            double pos = self->playPosFrames;
+            if (!std::isfinite(pos)) pos = 0.0;
+            if (looping) {
+                pos = std::fmod(pos, static_cast<double>(totalFrames));
+                if (pos < 0.0) pos += static_cast<double>(totalFrames);
+            } else {
+                pos = std::clamp(pos, 0.0, static_cast<double>(totalFrames));
             }
-            auto fireCrossedNotifications = [&](DWORD begin, DWORD end) {
+            const double startPos = pos;
+            const double advance = static_cast<double>(outFrames) * step;
+            const DWORD oldCursor =
+                static_cast<DWORD>(static_cast<std::size_t>(std::floor(startPos)) % totalFrames) *
+                bytesPerFrame;
+            double endPos = startPos + advance;
+            bool willStop = false;
+            if (looping) {
+                endPos = std::fmod(endPos, static_cast<double>(totalFrames));
+                if (endPos < 0.0) endPos += static_cast<double>(totalFrames);
+            } else if (endPos >= static_cast<double>(totalFrames)) {
+                endPos = static_cast<double>(totalFrames);
+                willStop = true;
+            }
+            const DWORD newCursor =
+                willStop ? 0u
+                         : static_cast<DWORD>(static_cast<std::size_t>(std::floor(endPos)) %
+                                              totalFrames) *
+                               bytesPerFrame;
+            // Fire notifications for source bytes crossed by this callback.
+            const std::uint64_t advanceBytes =
+                static_cast<std::uint64_t>(std::llround(advance * static_cast<double>(bytesPerFrame)));
+            if (looping && advanceBytes >= size) {
                 for (const NotifyPosition& n : self->notifications) {
-                    if (n.event == nullptr || n.offset == kDspnOffsetStop) continue;
-                    if (n.offset >= begin && n.offset < end) {
+                    if (n.event != nullptr && n.offset != kDspnOffsetStop) {
                         appendPending(n.event);
                         ++notificationCount;
                     }
                 }
-            };
-            int f = 0;
-            while (f < outFrames) {
-                if (cursor + bytesPerFrame > size) {
-                    if (looping) {
-                        cursor = 0;
-                    } else {
-                        stopped = true;
-                        break;
-                    }
-                }
-                std::size_t framesThisChunk = (size - cursor) / bytesPerFrame;
-                const std::size_t framesLeft = static_cast<std::size_t>(outFrames - f);
-                if (framesThisChunk > framesLeft) {
-                    framesThisChunk = framesLeft;
-                }
-                // Stop at the next notification boundary so events fire once
-                // per crossed range instead of scanning every notification for
-                // each sample.
-                DWORD nextNotify = 0xffffffffu;
+            } else if (advanceBytes > 0) {
+                const std::uint64_t begin = oldCursor;
+                const std::uint64_t end = begin + advanceBytes;
                 for (const NotifyPosition& n : self->notifications) {
                     if (n.event == nullptr || n.offset == kDspnOffsetStop) continue;
-                    if (n.offset >= cursor && n.offset < nextNotify) {
-                        nextNotify = n.offset;
-                    }
-                }
-                if (nextNotify != 0xffffffffu) {
-                    const std::size_t framesUntilCrossed =
-                        static_cast<std::size_t>((nextNotify - cursor) / bytesPerFrame) + 1u;
-                    if (framesUntilCrossed < framesThisChunk) {
-                        framesThisChunk = framesUntilCrossed;
-                    }
-                }
-                const DWORD oldCursor = cursor;
-                for (std::size_t i = 0; i < framesThisChunk; ++i, ++f) {
-                    const std::int16_t left = loadSample(data + cursor);
-                    const std::int16_t right =
-                        self->numChannels == 2 ? loadSample(data + cursor + 2) : left;
-                    if (captureThis) {
-                        rawCapture[static_cast<std::size_t>(f) * 2u] = left;
-                        rawCapture[static_cast<std::size_t>(f) * 2u + 1u] = right;
-                    }
-                    const std::int32_t scaledLeft =
-                        (static_cast<std::int32_t>(left) * gain + 16384) >> 15;
-                    const std::int32_t scaledRight =
-                        (static_cast<std::int32_t>(right) * gain + 16384) >> 15;
-                    std::int32_t l = static_cast<std::int32_t>(out[f * 2]) + scaledLeft;
-                    std::int32_t r = static_cast<std::int32_t>(out[f * 2 + 1]) + scaledRight;
-                    if (l > 32767) l = 32767;
-                    if (l < -32768) l = -32768;
-                    if (r > 32767) r = 32767;
-                    if (r < -32768) r = -32768;
-                    out[f * 2] = static_cast<std::int16_t>(l);
-                    out[f * 2 + 1] = static_cast<std::int16_t>(r);
-                    cursor += bytesPerFrame;
-                }
-                fireCrossedNotifications(oldCursor, cursor);
-                if (cursor >= size) {
-                    if (looping) {
-                        cursor = 0;
+                    bool crossed = false;
+                    if (end <= size) {
+                        crossed = n.offset >= begin && n.offset < end;
+                    } else if (looping) {
+                        crossed = n.offset >= begin || n.offset < (end % size);
                     } else {
-                        stopped = true;
-                        break;
+                        crossed = n.offset >= begin;
+                    }
+                    if (crossed) {
+                        appendPending(n.event);
+                        ++notificationCount;
                     }
                 }
             }
-            if (stopped && !looping) {
+            self->playPosFrames = endPos;
+            self->playCursor = willStop ? 0u : newCursor;
+            self->writeCursor = self->playCursor;
+            if (willStop) {
                 self->playing = false;
                 self->status &= ~(kDsStatusPlaying | kDsStatusLooping);
-                self->playCursor = 0;
+                self->playPosFrames = 0.0;
                 for (const NotifyPosition& n : self->notifications) {
                     if (n.event != nullptr && n.offset == kDspnOffsetStop) {
                         appendPending(n.event);
                         ++notificationCount;
                     }
                 }
-            } else {
-                self->playCursor = (cursor >= size) ? 0 : cursor;
             }
-            self->writeCursor = self->playCursor;
+            const bool captureThis = dumpActive && captureSource == nullptr;
             if (captureThis) {
+                captureSource = self;
+                captureStart = oldCursor;
                 captureEnd = self->playCursor;
+            }
+            const int framesToRender = willStop
+                ? std::min<int>(outFrames,
+                                static_cast<int>(std::ceil((static_cast<double>(totalFrames) -
+                                                            startPos) / step)))
+                : outFrames;
+            for (int f = 0; f < std::max(0, framesToRender); ++f) {
+                const double p = startPos + static_cast<double>(f) * step;
+                if (!looping && p >= static_cast<double>(totalFrames)) break;
+                const float left = interpolate(p, 0);
+                const float right = self->numChannels == 2 ? interpolate(p, 1) : left;
+                if (captureThis) {
+                    rawCapture[static_cast<std::size_t>(f) * 2u] =
+                        static_cast<std::int16_t>(std::lround(left));
+                    rawCapture[static_cast<std::size_t>(f) * 2u + 1u] =
+                        static_cast<std::int16_t>(std::lround(right));
+                }
+                const float scaledLeft =
+                    left * static_cast<float>(gain) / 32768.0f;
+                const float scaledRight =
+                    right * static_cast<float>(gain) / 32768.0f;
+                const float l = static_cast<float>(out[f * 2]) + scaledLeft;
+                const float r = static_cast<float>(out[f * 2 + 1]) + scaledRight;
+                out[f * 2] = static_cast<std::int16_t>(
+                    std::lround(std::clamp(l, -32768.0f, 32767.0f)));
+                out[f * 2 + 1] = static_cast<std::int16_t>(
+                    std::lround(std::clamp(r, -32768.0f, 32767.0f)));
             }
         }
     }
@@ -598,8 +659,7 @@ void SDLCALL audioCallback(void*, Uint8* stream, int len) {
     if (dumpActive && g_dumpRaw != nullptr && g_dumpOut != nullptr && g_dumpLog != nullptr &&
         rawCapture.size() == static_cast<std::size_t>(outFrames) * 2u) {
         std::fwrite(rawCapture.data(), sizeof(std::int16_t), rawCapture.size(), g_dumpRaw);
-        std::fwrite(out, sizeof(std::int16_t), static_cast<std::size_t>(outFrames) * 2u,
-                    g_dumpOut);
+        std::fwrite(out, sizeof(std::int16_t), static_cast<std::size_t>(outFrames) * 2u, g_dumpOut);
         std::fflush(g_dumpRaw);
         std::fflush(g_dumpOut);
         double rawPeak = 0.0, rawSumSq = 0.0;
@@ -1172,6 +1232,10 @@ extern "C" HRESULT WINAPI bufferPlay(FakeCom* self, DWORD reserved1, DWORD, DWOR
         self->playStartCursor = self->playCursor % size;
         self->playCursor = self->playStartCursor;
         self->writeCursor = self->playCursor;
+        const DWORD bytesPerFrame = self->numChannels != 0 ? self->blockAlign : 1u;
+        self->playPosFrames = bytesPerFrame != 0
+                                  ? static_cast<double>(self->playCursor) / bytesPerFrame
+                                  : 0.0;
         self->lastTotalBytes = 0;
         if (traceEnabled()) {
             std::fprintf(stderr,
@@ -1204,6 +1268,10 @@ extern "C" HRESULT WINAPI bufferSetCurrentPosition(FakeCom* self, DWORD position
     position -= position % align;
     self->playCursor = position;
     self->writeCursor = position;
+    if (self->numChannels != 0 && self->blockAlign != 0) {
+        self->playPosFrames = static_cast<double>(position) /
+                              static_cast<double>(self->blockAlign);
+    }
     if (self->playing) {
         self->playStart = std::chrono::steady_clock::now();
         self->playStartCursor = self->playCursor;

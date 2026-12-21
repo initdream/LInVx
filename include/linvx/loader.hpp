@@ -3,13 +3,16 @@
 #include "linvx/pe32.hpp"
 
 #include <cstddef>
+#include <condition_variable>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -35,6 +38,8 @@ struct LoadedImage {
     std::size_t relocationsApplied = 0;
     std::size_t relocationsUnsupported = 0;
     bool dllMainDone = false;
+    bool attached = false;
+    bool threadCallsDisabled = false;
     BindReport bind;
 
     LoadedImage() = default;
@@ -79,17 +84,47 @@ class Loader {
     }
 
     // Calls DllMain(DLL_PROCESS_ATTACH) of every loaded DLL that has not had
-    // it yet, dependencies first. Needs a Windows TEB on this thread (after
-    // win32::initProcess), so load() defers to it when called too early.
-    void runPendingDllMains();
+    // it yet, dependencies first, then the main executable's TLS callbacks.
+    // Needs a Windows TEB on this thread (after win32::initProcess), so load()
+    // defers to it when called too early. Returns false on DllMain failure.
+    bool runPendingDllMains();
+
+    // Notify loaded DLLs (and the main executable's TLS callbacks) about a
+    // newly created/exiting thread. Called with a Windows TEB current.
+    void notifyThreadAttach();
+    void notifyThreadDetach();
+
+    // Resolve an export on a mapped image, including forwarders. Returns an
+    // address ready for title code (native targets are wrapped when needed).
+    void* resolveExport(void* module, const ImportFunction& fn);
+
+    // Per-image DisableThreadLibraryCalls state.
+    bool disableThreadLibraryCalls(void* module);
+
+    LoadedImage* findImageByBase(void* base);
+    LoadedImage* findImageByName(std::string_view name);
+
+    // Reentrant loader lock (one owner thread at a time, recursively).
+    void lockLoader();
+    void unlockLoader();
 
   private:
+    struct ExportResolution {
+        void* address = nullptr;
+        bool byImage = false;
+        bool byNative = false;
+    };
+
     [[nodiscard]] std::expected<LoadedImage*, std::string> loadOne(
         const std::filesystem::path& path);
     [[nodiscard]] std::filesystem::path findSiblingDll(
         const std::filesystem::path& importerDir, std::string_view dll) const;
+    ExportResolution resolveExportFrom(const LoadedImage& image, const ImportFunction& fn,
+                                       int depth) const;
     void bindImage(LoadedImage& image);
     void protectImage(const LoadedImage& image, bool writable = false) const;
+    void runTlsCallbacks(const LoadedImage& image, std::uint32_t reason) const;
+    void removeImage(LoadedImage* image);
 
     NativeResolver nativeResolver_;
     bool wrapNative_ = false;
@@ -97,6 +132,13 @@ class Loader {
     std::unordered_map<std::string, LoadedImage*> byDllName_; // lower-case basename
     std::unordered_set<std::string> loadingPaths_;            // canonical, cycle guard
     std::vector<LoadedImage*> pendingDllMains_;
+    std::vector<LoadedImage*> attachOrder_;
+    bool mainProcessTlsDone_ = false;
+
+    std::mutex loaderMutex_;
+    std::condition_variable loaderCv_;
+    std::thread::id loaderOwner_{};
+    unsigned loaderDepth_ = 0;
 };
 
 } // namespace linvx

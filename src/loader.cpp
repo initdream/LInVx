@@ -2,13 +2,16 @@
 #include "linvx/win32.hpp" // TEB readiness and DllMain calls
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <fstream>
 #include <iterator>
 #include <mutex>
+#include <thread>
 #include <utility>
 
 #include <sys/mman.h>
@@ -204,33 +207,141 @@ const ExportFunction* LoadedImage::findExport(const ImportFunction& fn) const {
     return nullptr;
 }
 
+void Loader::lockLoader() {
+    const auto me = std::this_thread::get_id();
+    std::unique_lock lock(loaderMutex_);
+    loaderCv_.wait(lock, [&] { return loaderOwner_ == std::thread::id{} || loaderOwner_ == me; });
+    loaderOwner_ = me;
+    ++loaderDepth_;
+}
+
+void Loader::unlockLoader() {
+    std::lock_guard lock(loaderMutex_);
+    if (loaderDepth_ == 0) {
+        return;
+    }
+    if (--loaderDepth_ == 0) {
+        loaderOwner_ = {};
+        loaderCv_.notify_one();
+    }
+}
+
+namespace {
+class LoaderGuard {
+  public:
+    explicit LoaderGuard(Loader& loader) : loader_(loader) { loader_.lockLoader(); }
+    ~LoaderGuard() { loader_.unlockLoader(); }
+    LoaderGuard(const LoaderGuard&) = delete;
+    LoaderGuard& operator=(const LoaderGuard&) = delete;
+  private:
+    Loader& loader_;
+};
+
+std::string normalizeDllName(std::string_view name) {
+    std::string key(name);
+    const std::size_t slash = key.find_last_of("/\\");
+    if (slash != std::string::npos) {
+        key.erase(0, slash + 1);
+    }
+    for (char& c : key) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (key.find('.') == std::string::npos && !key.empty()) {
+        key += ".dll";
+    }
+    return key;
+}
+} // namespace
+
+Loader::ExportResolution Loader::resolveExportFrom(const LoadedImage& image,
+                                                    const ImportFunction& fn,
+                                                    int depth) const {
+    if (depth >= 32) {
+        return {};
+    }
+    const ExportFunction* found = image.findExport(fn);
+    if (found == nullptr) {
+        return {};
+    }
+    if (found->rva != 0) {
+        return {image.atRva(found->rva), true, false};
+    }
+    if (!found->forwarder || found->forwarder->empty()) {
+        return {};
+    }
+    const std::string& forward = *found->forwarder;
+    const std::size_t dot = forward.rfind('.');
+    if (dot == std::string::npos || dot == 0 || dot + 1 >= forward.size()) {
+        return {};
+    }
+    const std::string targetDll = normalizeDllName(forward.substr(0, dot));
+    const std::string targetSymbol = forward.substr(dot + 1);
+    ImportFunction target;
+    if (!targetSymbol.empty() && targetSymbol[0] == '#') {
+        char* end = nullptr;
+        const unsigned long ordinal = std::strtoul(targetSymbol.c_str() + 1, &end, 10);
+        if (end == targetSymbol.c_str() + 1 || *end != '\0' || ordinal > 0xffffu) {
+            return {};
+        }
+        target.ordinal = static_cast<std::uint16_t>(ordinal);
+    } else {
+        target.name = targetSymbol;
+    }
+    if (auto it = byDllName_.find(targetDll); it != byDllName_.end() && it->second != nullptr) {
+        ExportResolution forwarded = resolveExportFrom(*it->second, target, depth + 1);
+        if (forwarded.address != nullptr) {
+            return forwarded;
+        }
+    }
+    if (nativeResolver_) {
+        if (void* address = nativeResolver_(targetDll, target); address != nullptr) {
+            return {address, false, true};
+        }
+    }
+    return {};
+}
+
+void Loader::runTlsCallbacks(const LoadedImage& image, std::uint32_t reason) const {
+    if (win32::currentTeb() == nullptr || !image.info.tls) {
+        return;
+    }
+    for (const std::uint32_t rva : image.info.tls->callbackRvas) {
+        void* callback = image.atRva(rva);
+        if (callback == nullptr) {
+            continue;
+        }
+        std::uint32_t args[3] = {
+            static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(image.base)),
+            reason,
+            0,
+        };
+        (void)win32::callTitleStdcall(callback, args, 3);
+    }
+}
+
 std::expected<const LoadedImage*, std::string> Loader::load(const std::filesystem::path& path) {
+    LoaderGuard guard(*this);
     const std::size_t imageCountBefore = images_.size();
     auto mainImage = loadOne(path);
     if (!mainImage) {
         return std::unexpected(mainImage.error());
     }
     // Repeated LoadLibrary calls on an already-loaded DLL have nothing new to
-    // bind. Rebinding would briefly touch every image's protections for no
-    // reason while guest threads run.
+    // bind. Only the newly mapped images are bound and protected; existing
+    // images must not have their protections toggled while title threads run.
     if (images_.size() == imageCountBefore) {
         return mainImage.value();
     }
-    // A later LoadLibrary rebinds every image. Make their sections writable
-    // while preserving PROT_EXEC: other guest threads may be executing this
-    // code concurrently, and dropping PROT_EXEC even briefly makes them fault
-    // on the next instruction fetch after returning from a native call.
-    for (auto& image : images_) {
-        protectImage(*image, true);
+    for (std::size_t i = imageCountBefore; i < images_.size(); ++i) {
+        bindImage(*images_[i]);
     }
-    for (auto& image : images_) {
-        bindImage(*image);
-    }
-    for (auto& image : images_) {
-        protectImage(*image);
+    for (std::size_t i = imageCountBefore; i < images_.size(); ++i) {
+        protectImage(*images_[i]);
     }
     if (win32::currentTeb() != nullptr) {
-        runPendingDllMains();
+        if (!runPendingDllMains()) {
+            return std::unexpected("DLL initialization failed");
+        }
     }
     return mainImage.value();
 }
@@ -294,11 +405,8 @@ std::expected<LoadedImage*, std::string> Loader::loadOne(const std::filesystem::
     byDllName_.try_emplace(key, raw);
     images_.push_back(std::move(image));
     win32::notifyModuleLoaded(*raw);
-    if (raw->info.isDll && raw->info.entryPointRva != 0) {
-        pendingDllMains_.push_back(raw);
-    }
-
-    // Sibling DLLs next to this image, recursively.
+    // Sibling DLLs next to this image, recursively. Push this image after
+    // its dependencies so pendingDllMains_ is in dependency-first order.
     const std::filesystem::path dir = path.parent_path();
     for (const ImportLibrary& lib : raw->info.imports) {
         if (byDllName_.contains(lower(lib.dll))) {
@@ -313,6 +421,9 @@ std::expected<LoadedImage*, std::string> Loader::loadOne(const std::filesystem::
             std::fprintf(stderr, "linvx: warning: sibling %s failed to load: %s\n",
                          sibling.string().c_str(), child.error().c_str());
         }
+    }
+    if (raw->info.isDll && raw->info.entryPointRva != 0) {
+        pendingDllMains_.push_back(raw);
     }
     return raw;
 }
@@ -335,41 +446,51 @@ std::filesystem::path Loader::findSiblingDll(const std::filesystem::path& import
 void Loader::bindImage(LoadedImage& image) {
     BindReport& report = image.bind;
     for (const ImportLibrary& lib : image.info.imports) {
-        void* address = nullptr;
         const LoadedImage* sibling = nullptr;
-        if (auto it = byDllName_.find(lower(lib.dll)); it != byDllName_.end()) {
+        if (auto it = byDllName_.find(normalizeDllName(lib.dll));
+            it != byDllName_.end()) {
             sibling = it->second;
         }
+        const std::uint32_t slotBase = lib.firstThunkRva;
         for (std::size_t i = 0; i < lib.functions.size(); ++i) {
             const ImportFunction& fn = lib.functions[i];
-            address = nullptr;
+            void* address = nullptr;
+            bool native = false;
             if (sibling != nullptr) {
-                if (const ExportFunction* found = sibling->findExport(fn)) {
-                    address = sibling->atRva(found->rva);
-                    ++report.answeredByImage;
+                ExportResolution resolved = resolveExportFrom(*sibling, fn, 0);
+                address = resolved.address;
+                native = resolved.byNative;
+                if (address != nullptr) {
+                    if (native) {
+                        ++report.answeredByNative;
+                    } else {
+                        ++report.answeredByImage;
+                    }
                 }
             }
             if (address == nullptr && nativeResolver_) {
                 address = nativeResolver_(lib.dll, fn);
                 if (address != nullptr) {
                     ++report.answeredByNative;
-                    if (wrapNative_) {
-                        address = win32::makeNativeTrampoline(address);
-                    }
+                    native = true;
                 }
+            }
+            if (address != nullptr && native && wrapNative_) {
+                address = win32::makeNativeTrampoline(address);
             }
             if (address == nullptr) {
                 const std::string name =
                     fn.name.value_or("#" + std::to_string(fn.ordinal.value_or(0)));
                 address = makeMissingImportStub(lib.dll, name);
                 ++report.stubbed;
-                if (sibling != nullptr && report.missingExports.size() < 32) {
+                if ((sibling != nullptr || std::getenv("LINVX_REPORT_STUBS") != nullptr) &&
+                    report.missingExports.size() < 64) {
                     report.missingExports.push_back(std::format("{}!{}", lib.dll, name));
                 }
             }
-            if (lib.firstThunkRva != 0) {
+            if (slotBase != 0) {
                 auto* slot = reinterpret_cast<std::uintptr_t*>(
-                    image.atRva(lib.firstThunkRva + static_cast<std::uint32_t>(i * 4)));
+                    image.atRva(slotBase + static_cast<std::uint32_t>(i * 4)));
                 if (slot != nullptr) {
                     *slot = reinterpret_cast<std::uintptr_t>(address);
                 }
@@ -378,23 +499,155 @@ void Loader::bindImage(LoadedImage& image) {
     }
 }
 
-void Loader::runPendingDllMains() {
-    if (win32::currentTeb() == nullptr || pendingDllMains_.empty()) {
-        return;
+void Loader::removeImage(LoadedImage* image) {
+    if (image == nullptr) return;
+    const std::string key = normalizeDllName(image->path.filename().string());
+    if (auto it = byDllName_.find(key); it != byDllName_.end() && it->second == image) {
+        byDllName_.erase(it);
+    }
+    attachOrder_.erase(std::remove(attachOrder_.begin(), attachOrder_.end(), image),
+                       attachOrder_.end());
+    pendingDllMains_.erase(std::remove(pendingDllMains_.begin(), pendingDllMains_.end(), image),
+                           pendingDllMains_.end());
+    win32::forgetModule(*image);
+    images_.erase(std::remove_if(images_.begin(), images_.end(),
+                                 [&](const std::unique_ptr<LoadedImage>& candidate) {
+                                     return candidate.get() == image;
+                                 }),
+                  images_.end());
+}
+
+bool Loader::runPendingDllMains() {
+    LoaderGuard guard(*this);
+    if (win32::currentTeb() == nullptr) {
+        return true;
     }
     std::vector<LoadedImage*> pending;
     pending.swap(pendingDllMains_);
-    // Later-loaded images import earlier ones, so reverse order runs the
-    // dependencies' DllMain first.
-    for (auto it = pending.rbegin(); it != pending.rend(); ++it) {
-        LoadedImage& image = **it;
+    bool failed = false;
+    LoadedImage* failedImage = nullptr;
+    for (std::size_t i = 0; i < pending.size(); ++i) {
+        LoadedImage& image = *pending[i];
         if (image.dllMainDone) {
             continue;
         }
+        if (std::getenv("LINVX_TRACE") != nullptr) {
+            std::fprintf(stderr, "linvx: loader attach %s base=%p entry=%x\n",
+                         image.path.filename().string().c_str(),
+                         reinterpret_cast<void*>(image.base), image.info.entryPointRva);
+        }
+        runTlsCallbacks(image, 1 /*DLL_PROCESS_ATTACH*/);
         image.dllMainDone = true;
-        win32::callDllMain(image.atRva(image.info.entryPointRva), image.base,
-                           1 /*DLL_PROCESS_ATTACH*/, nullptr);
+        if (image.info.entryPointRva != 0) {
+            const std::uint32_t ok = win32::callDllMain(
+                image.atRva(image.info.entryPointRva), image.base,
+                1 /*DLL_PROCESS_ATTACH*/, nullptr);
+            if (ok == 0) {
+                failed = true;
+                failedImage = &image;
+                // Roll back the refused image and the not-yet-attached tail.
+                std::vector<LoadedImage*> refused;
+                for (std::size_t j = i; j < pending.size(); ++j) {
+                    refused.push_back(pending[j]);
+                }
+                for (LoadedImage* victim : refused) {
+                    removeImage(victim);
+                }
+                break;
+            }
+        }
+        image.attached = true;
+        attachOrder_.push_back(&image);
     }
+    (void)failedImage;
+    if (failed) {
+        return false;
+    }
+    if (!mainProcessTlsDone_ && !images_.empty()) {
+        LoadedImage& mainImage = *images_.front();
+        if (!mainImage.info.isDll) {
+            runTlsCallbacks(mainImage, 1 /*DLL_PROCESS_ATTACH*/);
+            mainImage.attached = true;
+            mainProcessTlsDone_ = true;
+        }
+    }
+    return true;
+}
+
+void Loader::notifyThreadAttach() {
+    LoaderGuard guard(*this);
+    if (win32::currentTeb() == nullptr) return;
+    const auto notify = [&](LoadedImage& image) {
+        if (image.threadCallsDisabled) return;
+        runTlsCallbacks(image, 2 /*DLL_THREAD_ATTACH*/);
+        if (image.info.isDll && image.info.entryPointRva != 0 && image.dllMainDone) {
+            (void)win32::callDllMain(image.atRva(image.info.entryPointRva), image.base,
+                                     2 /*DLL_THREAD_ATTACH*/, nullptr);
+        }
+    };
+    for (LoadedImage* image : attachOrder_) {
+        if (image != nullptr && image->attached) notify(*image);
+    }
+    if (!images_.empty() && images_.front()->attached && !images_.front()->info.isDll) {
+        runTlsCallbacks(*images_.front(), 2 /*DLL_THREAD_ATTACH*/);
+    }
+}
+
+void Loader::notifyThreadDetach() {
+    LoaderGuard guard(*this);
+    if (win32::currentTeb() == nullptr) return;
+    const auto notify = [&](LoadedImage& image) {
+        if (image.threadCallsDisabled) return;
+        runTlsCallbacks(image, 3 /*DLL_THREAD_DETACH*/);
+        if (image.info.isDll && image.info.entryPointRva != 0 && image.dllMainDone) {
+            (void)win32::callDllMain(image.atRva(image.info.entryPointRva), image.base,
+                                     3 /*DLL_THREAD_DETACH*/, nullptr);
+        }
+    };
+    for (auto it = attachOrder_.rbegin(); it != attachOrder_.rend(); ++it) {
+        if (*it != nullptr && (*it)->attached) notify(**it);
+    }
+    if (!images_.empty() && images_.front()->attached && !images_.front()->info.isDll) {
+        runTlsCallbacks(*images_.front(), 3 /*DLL_THREAD_DETACH*/);
+    }
+}
+
+void* Loader::resolveExport(void* module, const ImportFunction& fn) {
+    LoaderGuard guard(*this);
+    LoadedImage* image = findImageByBase(module);
+    if (image == nullptr) return nullptr;
+    ExportResolution resolved = resolveExportFrom(*image, fn, 0);
+    if (resolved.address != nullptr && resolved.byNative && wrapNative_) {
+        return win32::makeNativeTrampoline(resolved.address);
+    }
+    return resolved.address;
+}
+
+bool Loader::disableThreadLibraryCalls(void* module) {
+    LoaderGuard guard(*this);
+    LoadedImage* image = findImageByBase(module);
+    if (image == nullptr || image->info.tls.has_value()) {
+        return false;
+    }
+    image->threadCallsDisabled = true;
+    return true;
+}
+
+LoadedImage* Loader::findImageByBase(void* base) {
+    for (const auto& image : images_) {
+        if (image != nullptr && image->base == base) {
+            return image.get();
+        }
+    }
+    return nullptr;
+}
+
+LoadedImage* Loader::findImageByName(std::string_view name) {
+    const std::string key = normalizeDllName(name);
+    if (auto it = byDllName_.find(key); it != byDllName_.end()) {
+        return it->second;
+    }
+    return nullptr;
 }
 
 void Loader::protectImage(const LoadedImage& image, bool writable) const {

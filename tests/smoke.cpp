@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <atomic>
 #include <filesystem>
 #include <cstring>
 #include <string>
@@ -36,16 +37,45 @@ BOOL WINAPI WriteFile(HANDLE, const void*, DWORD, DWORD*, void*);
 BOOL WINAPI ReadFile(HANDLE, void*, DWORD, DWORD*, void*);
 BOOL WINAPI CloseHandle(HANDLE);
 DWORD WINAPI TlsAlloc();
+BOOL WINAPI TlsFree(DWORD);
 BOOL WINAPI TlsSetValue(DWORD, void*);
 void* WINAPI TlsGetValue(DWORD);
+DWORD WINAPI FlsAlloc(void*);
+BOOL WINAPI FlsFree(DWORD);
+BOOL WINAPI FlsSetValue(DWORD, void*);
+void* WINAPI FlsGetValue(DWORD);
+DWORD WINAPI GetLastError();
+void WINAPI SetLastError(DWORD);
+BOOL WINAPI QueryPerformanceFrequency(std::int64_t*);
+BOOL WINAPI QueryPerformanceCounter(std::int64_t*);
 void WINAPI InitializeCriticalSection(void*);
 void WINAPI EnterCriticalSection(void*);
 void WINAPI LeaveCriticalSection(void*);
 void WINAPI DeleteCriticalSection(void*);
 BOOL WINAPI TryEnterCriticalSection(void*);
+void WINAPI InitializeSRWLock(void*);
+void WINAPI AcquireSRWLockExclusive(void*);
+void WINAPI ReleaseSRWLockExclusive(void*);
+void WINAPI AcquireSRWLockShared(void*);
+void WINAPI ReleaseSRWLockShared(void*);
+BOOL WINAPI TryAcquireSRWLockExclusive(void*);
+BOOL WINAPI TryAcquireSRWLockShared(void*);
+void WINAPI InitializeConditionVariable(void*);
+BOOL WINAPI SleepConditionVariableSRW(void*, void*, DWORD, DWORD);
+BOOL WINAPI SleepConditionVariableCS(void*, void*, DWORD);
+void WINAPI WakeConditionVariable(void*);
+void WINAPI WakeAllConditionVariable(void*);
 HANDLE WINAPI CreateEventA(void*, BOOL, BOOL, const char*);
 BOOL WINAPI SetEvent(HANDLE);
+BOOL WINAPI ResetEvent(HANDLE);
 DWORD WINAPI WaitForSingleObject(HANDLE, DWORD);
+DWORD WINAPI WaitForMultipleObjects(DWORD, const void*, BOOL, DWORD);
+HANDLE WINAPI CreateMutexA(void*, BOOL, const char*);
+BOOL WINAPI ReleaseMutex(HANDLE);
+HANDLE WINAPI CreateSemaphoreA(void*, std::int32_t, std::int32_t, const char*);
+BOOL WINAPI ReleaseSemaphore(HANDLE, std::int32_t, std::int32_t*);
+HANDLE WINAPI CreateWaitableTimerW(void*, BOOL, const std::uint16_t*);
+BOOL WINAPI SetWaitableTimer(HANDLE, const std::int64_t*, std::int32_t, void*, void*, BOOL);
 typedef DWORD(WINAPI* ThreadProc)(void*);
 HANDLE WINAPI CreateThread(void*, std::size_t, ThreadProc, void*, DWORD, DWORD*);
 BOOL WINAPI GetExitCodeThread(HANDLE, DWORD*);
@@ -133,6 +163,13 @@ HRESULT WINAPI DirectDrawCreate(const void*, void**, void*);
 
 linvx::win32::Teb32* g_mainTeb = nullptr;
 bool g_threadTebOk = false;
+std::atomic<int> g_flsCallbackCount{0};
+std::atomic<void*> g_flsCallbackValue{nullptr};
+
+extern "C" void WINAPI smokeFlsCallback(void* value) {
+    g_flsCallbackCount.fetch_add(1, std::memory_order_relaxed);
+    g_flsCallbackValue.store(value, std::memory_order_relaxed);
+}
 
 extern "C" LRESULT WINAPI smokeWndProc(void*, std::uint32_t message, std::uintptr_t, std::int32_t) {
     return message == 0x0401 ? 123 : 0;
@@ -142,11 +179,51 @@ void* g_wrappedProbe = nullptr;
 std::uint32_t g_fakeTls = 0;
 int g_probeValue = 0;
 std::uint32_t g_runnerRc = 0;
+std::atomic<int> g_fsGenerationCount{0};
+std::atomic<bool> g_fsNestedOk{true};
+linvx::win32::Teb32* g_fsExpectedTeb = nullptr;
+
+std::uint16_t readFsSelector() {
+    std::uint16_t selector = 0;
+    __asm__ volatile("mov %%fs, %0" : "=r"(selector));
+    return selector;
+}
 
 extern "C" DWORD WINAPI probeTarget(void* param) {
     linvx::win32::Teb32* teb = linvx::win32::currentTeb();
     *static_cast<int*>(param) = teb != nullptr ? 1 : 0;
     return 42;
+}
+
+// Runs with FS pointing at a Windows TEB. Verifies FS:0x18 resolves to the
+// TEB registered for this thread even after several generations of threads.
+extern "C" DWORD WINAPI nestedFsTitleEntry() {
+    std::uint32_t self = 0;
+    std::uint32_t tls = 0;
+    __asm__ volatile("mov %%fs:0x18, %0" : "=r"(self));
+    __asm__ volatile("mov %%fs:0x2c, %0" : "=r"(tls));
+    if (self != static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(g_fsExpectedTeb)) ||
+        tls == 0) {
+        return 1;
+    }
+    return 42;
+}
+
+void runNestedFsGeneration(int generation) {
+    const std::uint16_t hostFs = readFsSelector();
+    linvx::win32::Teb32* teb = linvx::win32::beginWinThread();
+    g_fsExpectedTeb = teb;
+    const DWORD rc =
+        linvx::win32::callTitleEntry(reinterpret_cast<void*>(&nestedFsTitleEntry));
+    if (rc != 42 || readFsSelector() != hostFs) {
+        g_fsNestedOk.store(false, std::memory_order_relaxed);
+    }
+    g_fsGenerationCount.fetch_add(1, std::memory_order_relaxed);
+    if (generation + 1 < 4) {
+        std::thread child([generation] { runNestedFsGeneration(generation + 1); });
+        child.join();
+    }
+    linvx::win32::endWinThread(teb);
 }
 
 // Runs with FS pointing at a Windows TEB: only raw FS reads, globals, and a
@@ -204,6 +281,11 @@ extern "C" BOOL WINAPI smokeDsEnumCallback(const void* guid, const char16_t* des
     }
     ++st->count;
     return 1;
+}
+
+extern "C" DWORD WINAPI smokeMutexOwner(void* param) {
+    (void)WaitForSingleObject(static_cast<HANDLE>(param), 0);
+    return 7;
 }
 
 extern "C" DWORD WINAPI smokeThread(void* param) {
@@ -544,11 +626,44 @@ int main() {
         std::filesystem::remove_all("/tmp/linvx-case", ec);
     }
 
-    // TLS.
+    // TLS: index 0 reserved, LastError cleared on read, generation checked.
     const DWORD slot = TlsAlloc();
-    CHECK(slot != 0xffffffffu);
+    CHECK(slot != 0xffffffffu && slot != 0);
     CHECK(TlsSetValue(slot, reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x1234))) == 1);
+    SetLastError(999);
     CHECK(TlsGetValue(slot) == reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x1234)));
+    CHECK(GetLastError() == 0);
+    CHECK(TlsFree(0) == 0 && GetLastError() == 87);
+    CHECK(TlsGetValue(0xffffffffu) == nullptr && GetLastError() == 87);
+
+    // FLS: index 0 prohibited; callbacks run on FlsFree and thread exit.
+    {
+        const DWORD fls = FlsAlloc(reinterpret_cast<void*>(&smokeFlsCallback));
+        CHECK(fls != 0xffffffffu && fls != 0);
+        CHECK(FlsFree(0) == 0 && GetLastError() == 87);
+        CHECK(FlsSetValue(0, reinterpret_cast<void*>(1)) == 0 && GetLastError() == 87);
+        CHECK(FlsSetValue(fls, reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x5678))) == 1);
+        SetLastError(999);
+        CHECK(FlsGetValue(fls) == reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x5678)));
+        CHECK(GetLastError() == 0);
+        std::atomic<int> threadSet{0};
+        std::thread flsRunner([&] {
+            linvx::win32::Teb32* teb = linvx::win32::beginWinThread();
+            threadSet.store(FlsSetValue(fls, reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x1111))));
+            linvx::win32::endWinThread(teb);
+        });
+        flsRunner.join();
+        CHECK(threadSet.load() == 1);
+        CHECK(g_flsCallbackCount.load() == 1);
+        CHECK(g_flsCallbackValue.load() ==
+              reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x1111)));
+        CHECK(FlsSetValue(fls, reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x2222))) == 1);
+        CHECK(FlsFree(fls) == 1);
+        CHECK(g_flsCallbackCount.load() == 2);
+        CHECK(g_flsCallbackValue.load() ==
+              reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x2222)));
+        CHECK(FlsFree(fls) == 0 && GetLastError() == 87);
+    }
 
     // Critical section (recursive on the same thread).
     alignas(8) unsigned char crit[24]{};
@@ -647,7 +762,156 @@ int main() {
     CHECK(GetTickCount() - waitStart >= 25);
     CHECK(SetEvent(event) == 1);
     CHECK(WaitForSingleObject(event, 0) == 0); // WAIT_OBJECT_0
+    CHECK(SetEvent(event) == 1);
+    CHECK(ResetEvent(event) == 1);
+    CHECK(WaitForSingleObject(event, 0) == 258);
+
+    // Auto-reset events, wait-any/wait-all, validation and abandoned mutexes.
+    HANDLE autoEvent = CreateEventA(nullptr, 0, 1, nullptr);
+    CHECK(autoEvent != nullptr);
+    CHECK(WaitForSingleObject(autoEvent, 0) == 0);
+    CHECK(WaitForSingleObject(autoEvent, 0) == 258);
+    CHECK(SetEvent(event) == 1);
+    CHECK(SetEvent(autoEvent) == 1);
+    HANDLE multiHandles[2] = {autoEvent, event};
+    CHECK(WaitForMultipleObjects(2, multiHandles, 1, 0) == 0);
+    CHECK(WaitForSingleObject(autoEvent, 0) == 258);
+    CHECK(WaitForSingleObject(event, 0) == 0);
+    CHECK(SetEvent(autoEvent) == 1);
+    CHECK(WaitForMultipleObjects(2, multiHandles, 0, 0) == 0);
+    CHECK(WaitForSingleObject(autoEvent, 0) == 258);
+    HANDLE manyHandles[65]{};
+    CHECK(WaitForMultipleObjects(0, multiHandles, 0, 0) == 0xffffffffu && GetLastError() == 87);
+    CHECK(WaitForMultipleObjects(65, manyHandles, 0, 0) == 0xffffffffu && GetLastError() == 87);
+    HANDLE invalidHandle = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(0x123456));
+    CHECK(WaitForSingleObject(invalidHandle, 0) == 0xffffffffu && GetLastError() == 6);
+    CHECK(WaitForMultipleObjects(1, &invalidHandle, 0, 0) == 0xffffffffu && GetLastError() == 6);
+    CHECK(CloseHandle(autoEvent) == 1);
     CHECK(CloseHandle(event) == 1);
+
+    HANDLE mutex = CreateMutexA(nullptr, 0, nullptr);
+    CHECK(mutex != nullptr);
+    CHECK(WaitForSingleObject(mutex, 0) == 0);
+    CHECK(WaitForSingleObject(mutex, 0) == 0); // recursive
+    CHECK(ReleaseMutex(mutex) == 1);
+    CHECK(ReleaseMutex(mutex) == 1);
+    CHECK(ReleaseMutex(mutex) == 0 && GetLastError() == 288);
+    {
+        // A thread exiting while owning a mutex leaves it abandoned once.
+        HANDLE abandonedMutex = CreateMutexA(nullptr, 0, nullptr);
+        CHECK(abandonedMutex != nullptr);
+        DWORD ownerTid = 0;
+        HANDLE ownerThread = CreateThread(nullptr, 0, &smokeMutexOwner, abandonedMutex, 0,
+                                          &ownerTid);
+        CHECK(ownerThread != nullptr && ownerTid != 0);
+        CHECK(WaitForSingleObject(ownerThread, 0xffffffffu) == 0);
+        CHECK(CloseHandle(ownerThread) == 1);
+        CHECK(WaitForSingleObject(abandonedMutex, 0) == 0x80); // WAIT_ABANDONED
+        CHECK(ReleaseMutex(abandonedMutex) == 1);
+        CHECK(CloseHandle(abandonedMutex) == 1);
+    }
+    CHECK(CloseHandle(mutex) == 1);
+
+    HANDLE semaphore = CreateSemaphoreA(nullptr, 1, 2, nullptr);
+    CHECK(semaphore != nullptr);
+    CHECK(WaitForSingleObject(semaphore, 0) == 0);
+    CHECK(WaitForSingleObject(semaphore, 0) == 258);
+    std::int32_t previousCount = -1;
+    CHECK(ReleaseSemaphore(semaphore, 2, &previousCount) == 1 && previousCount == 0);
+    CHECK(ReleaseSemaphore(semaphore, 1, &previousCount) == 0 && GetLastError() == 298);
+    CHECK(WaitForSingleObject(semaphore, 0) == 0);
+    CHECK(WaitForSingleObject(semaphore, 0) == 0);
+    CHECK(WaitForSingleObject(semaphore, 0) == 258);
+    CHECK(CloseHandle(semaphore) == 1);
+
+    // SRW shared/exclusive locks and condition variables.
+    {
+        std::uintptr_t srw = 0;
+        InitializeSRWLock(&srw);
+        CHECK(TryAcquireSRWLockExclusive(&srw) == 1);
+        CHECK(TryAcquireSRWLockExclusive(&srw) == 0);
+        CHECK(TryAcquireSRWLockShared(&srw) == 0);
+        ReleaseSRWLockExclusive(&srw);
+        CHECK(TryAcquireSRWLockShared(&srw) == 1);
+        CHECK(TryAcquireSRWLockShared(&srw) == 1);
+        CHECK(TryAcquireSRWLockExclusive(&srw) == 0);
+        ReleaseSRWLockShared(&srw);
+        ReleaseSRWLockShared(&srw);
+        CHECK(TryAcquireSRWLockExclusive(&srw) == 1);
+        ReleaseSRWLockExclusive(&srw);
+
+        std::uintptr_t cv = 0;
+        InitializeConditionVariable(&cv);
+        std::uintptr_t cvSrw = 0;
+        InitializeSRWLock(&cvSrw);
+        AcquireSRWLockShared(&cvSrw);
+        const DWORD cvStart = GetTickCount();
+        CHECK(SleepConditionVariableSRW(&cv, &cvSrw, 25, 1) == 0 && GetLastError() == 1460);
+        CHECK(GetTickCount() - cvStart >= 10);
+        CHECK(TryAcquireSRWLockExclusive(&cvSrw) == 0); // shared mode reacquired
+        CHECK(TryAcquireSRWLockShared(&cvSrw) == 1);
+        ReleaseSRWLockShared(&cvSrw);
+        ReleaseSRWLockShared(&cvSrw);
+
+        std::uintptr_t cv2 = 0;
+        std::uintptr_t cvSrw2 = 0;
+        InitializeConditionVariable(&cv2);
+        InitializeSRWLock(&cvSrw2);
+        AcquireSRWLockExclusive(&cvSrw2);
+        std::atomic<bool> helperEntered{false};
+        std::thread waker([&] {
+            AcquireSRWLockExclusive(&cvSrw2);
+            helperEntered.store(true);
+            WakeConditionVariable(&cv2);
+            ReleaseSRWLockExclusive(&cvSrw2);
+        });
+        Sleep(5);
+        CHECK(SleepConditionVariableSRW(&cv2, &cvSrw2, 1000, 0) == 1);
+        CHECK(helperEntered.load());
+        CHECK(TryAcquireSRWLockExclusive(&cvSrw2) == 0);
+        ReleaseSRWLockExclusive(&cvSrw2);
+        waker.join();
+    }
+    {
+        alignas(8) unsigned char cvCrit[24]{};
+        InitializeCriticalSection(cvCrit);
+        std::uintptr_t cv = 0;
+        InitializeConditionVariable(&cv);
+        EnterCriticalSection(cvCrit);
+        const DWORD start = GetTickCount();
+        CHECK(SleepConditionVariableCS(&cv, cvCrit, 25) == 0 && GetLastError() == 1460);
+        CHECK(GetTickCount() - start >= 10);
+        std::atomic<bool> helperEntered{false};
+        std::thread waker([&] {
+            EnterCriticalSection(cvCrit);
+            helperEntered.store(true);
+            WakeAllConditionVariable(&cv);
+            LeaveCriticalSection(cvCrit);
+        });
+        Sleep(5);
+        CHECK(SleepConditionVariableCS(&cv, cvCrit, 1000) == 1);
+        CHECK(helperEntered.load());
+        LeaveCriticalSection(cvCrit);
+        waker.join();
+        DeleteCriticalSection(cvCrit);
+    }
+
+    // Waitable timer and Windows 10 MHz performance counter.
+    {
+        HANDLE timer = CreateWaitableTimerW(nullptr, 1, nullptr);
+        CHECK(timer != nullptr);
+        std::int64_t due = -30'0000; // relative -30 ms
+        CHECK(SetWaitableTimer(timer, &due, 0, nullptr, nullptr, 0) == 1);
+        const DWORD timerStart = GetTickCount();
+        CHECK(WaitForSingleObject(timer, 1000) == 0);
+        CHECK(GetTickCount() - timerStart >= 15);
+        CHECK(CloseHandle(timer) == 1);
+        std::int64_t frequency = 0, first = 0, second = 0;
+        CHECK(QueryPerformanceFrequency(&frequency) == 1 && frequency == 10'000'000);
+        CHECK(QueryPerformanceCounter(&first) == 1);
+        Sleep(10);
+        CHECK(QueryPerformanceCounter(&second) == 1 && second > first);
+    }
 
     // Thread.
     int value = 0;
@@ -1594,6 +1858,17 @@ int main() {
         CHECK(g_runnerRc == 42);
         CHECK(g_fakeTls != 0);
         CHECK(g_probeValue == 1);
+    }
+
+    // FS/TLS regression: nested guest thread generations must each get their
+    // own GDT TLS entry and restore the host FS (including selector 0).
+    {
+        g_fsGenerationCount.store(0, std::memory_order_relaxed);
+        g_fsNestedOk.store(true, std::memory_order_relaxed);
+        std::thread runner([] { runNestedFsGeneration(0); });
+        runner.join();
+        CHECK(g_fsNestedOk.load(std::memory_order_relaxed));
+        CHECK(g_fsGenerationCount.load(std::memory_order_relaxed) == 4);
     }
 
     // wsprintfA/W (cdecl, bounded formatter).

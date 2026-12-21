@@ -78,16 +78,30 @@ inline std::int32_t rawSyscall1(std::uint32_t number, void* arg) {
 }
 
 bool createSelectorForBase(std::uint32_t base, std::uint16_t& selectorOut) {
-    UserDesc desc{};
-    desc.entryNumber = static_cast<std::uint32_t>(-1);
-    desc.baseAddr = base;
-    desc.limit = 0xffffffffu;
-    desc.flags = 0x41u; // seg_32bit=1, useable=1 (bit 6)
-    if (rawSyscall1(243, &desc) < 0) { // __NR_set_thread_area
-        return false;
+    // On i386 Linux glibc uses GS for its own TLS. The kernel provides three
+    // GDT TLS entries per thread; the Windows TEB lives in FS, so we must use
+    // one of the remaining fixed entries rather than allocating a fresh entry
+    // with entryNumber=-1 on every thread (new threads inherit the parent's
+    // GDT TLS descriptors, and after two generations allocation fails).
+    std::uint16_t gsSelector = 0;
+    __asm__ volatile("mov %%gs, %0" : "=r"(gsSelector));
+    const std::uint32_t gsEntry = (static_cast<std::uint32_t>(gsSelector) >> 3) & 0x1fffu;
+    constexpr std::uint32_t kCandidates[] = {13u, 14u, 12u};
+    for (std::uint32_t entry : kCandidates) {
+        if (entry == gsEntry) {
+            continue;
+        }
+        UserDesc desc{};
+        desc.entryNumber = entry;
+        desc.baseAddr = base;
+        desc.limit = 0xffffffffu;
+        desc.flags = 0x41u; // seg_32bit=1, useable=1 (bit 6)
+        if (rawSyscall1(243, &desc) == 0) { // __NR_set_thread_area
+            selectorOut = static_cast<std::uint16_t>((entry << 3) | 3u);
+            return true;
+        }
     }
-    selectorOut = static_cast<std::uint16_t>((desc.entryNumber << 3) | 3u);
-    return true;
+    return false;
 }
 
 void lockEntries() {
@@ -137,7 +151,9 @@ extern "C" std::uint32_t linvx_title_return_address() {
 
 extern "C" __attribute__((regparm(1))) void linvx_switch_to_host(void* opaque) {
     auto* entry = static_cast<HostFsEntry*>(opaque);
-    if (entry != nullptr && entry->hostSelector != 0) {
+    if (entry != nullptr) {
+        // Restore the host FS even when it was 0 (the normal state for a
+        // fresh Linux i386 thread, where glibc TLS lives in GS).
         loadFsSelector(entry->hostSelector);
     }
 }
@@ -164,8 +180,10 @@ void registerThreadFs(void* winFsBase) {
     std::uint16_t currentSelector = 0;
     __asm__ volatile("mov %%fs, %0" : "=r"(currentSelector));
     UserDesc desc{};
-    desc.entryNumber = 0;
-    (void)rawSyscall1(244, &desc); // __NR_get_thread_area
+    desc.entryNumber = (static_cast<std::uint32_t>(currentSelector) >> 3) & 0x1fffu;
+    if (desc.entryNumber != 0) {
+        (void)rawSyscall1(244, &desc); // __NR_get_thread_area
+    }
     entry->hostBase = desc.baseAddr;
     entry->hostSelector = currentSelector;
     entry->winBase = reinterpret_cast<std::uint32_t>(winFsBase);

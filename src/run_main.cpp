@@ -12,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <iostream>
 #include <pthread.h>
 #include <string>
@@ -472,6 +473,263 @@ void installFaultHandler() {
 #endif
 }
 
+// Optional read-only spatial-audio diagnostics. Enabled with
+// LINVX_SPATIAL_DIAG=/path/prefix; writes <prefix>.listeners.csv,
+// <prefix>.sounds.csv and <prefix>.state.csv sampled at 10 Hz. This does not
+// modify guest state and is inactive unless the environment variable is set.
+struct SpatialMap {
+    std::uintptr_t begin = 0;
+    std::uintptr_t end = 0;
+};
+
+std::vector<SpatialMap> g_spatialMaps;
+
+void refreshSpatialMaps() {
+    std::vector<SpatialMap> maps;
+    std::ifstream in("/proc/self/maps");
+    std::string line;
+    while (std::getline(in, line)) {
+        unsigned long long begin = 0, end = 0;
+        char perms[8]{};
+        if (std::sscanf(line.c_str(), "%llx-%llx %7s", &begin, &end, perms) == 3 &&
+            perms[0] == 'r') {
+            maps.push_back({static_cast<std::uintptr_t>(begin), static_cast<std::uintptr_t>(end)});
+        }
+    }
+    std::sort(maps.begin(), maps.end(), [](const SpatialMap& a, const SpatialMap& b) {
+        return a.begin < b.begin;
+    });
+    g_spatialMaps = std::move(maps);
+}
+
+bool spatialReadable(std::uintptr_t addr, std::size_t size) {
+    if (addr == 0 || size == 0 || addr + size < addr) return false;
+    const std::uintptr_t end = addr + size;
+    auto it = std::lower_bound(g_spatialMaps.begin(), g_spatialMaps.end(), addr,
+                               [](const SpatialMap& m, std::uintptr_t a) { return m.end <= a; });
+    return it != g_spatialMaps.end() && it->begin <= addr && end <= it->end;
+}
+
+template <typename T>
+bool readGuest(std::uintptr_t addr, T& value) {
+    if (!spatialReadable(addr, sizeof(T))) return false;
+    std::memcpy(&value, reinterpret_cast<const void*>(addr), sizeof(T));
+    return true;
+}
+
+bool readU8(std::uintptr_t addr, std::uint8_t& v) { return readGuest(addr, v); }
+bool readU16(std::uintptr_t addr, std::uint16_t& v) { return readGuest(addr, v); }
+bool readU32(std::uintptr_t addr, std::uint32_t& v) { return readGuest(addr, v); }
+bool readF32(std::uintptr_t addr, float& v) { return readGuest(addr, v); }
+
+void runSpatialDiagnostics(const std::string& prefix) {
+    std::string listenerPath = prefix + ".listeners.csv";
+    std::string soundPath = prefix + ".sounds.csv";
+    std::string statePath = prefix + ".state.csv";
+    FILE* lf = std::fopen(listenerPath.c_str(), "w");
+    FILE* sf = std::fopen(soundPath.c_str(), "w");
+    FILE* tf = std::fopen(statePath.c_str(), "w");
+    if (lf == nullptr || sf == nullptr || tf == nullptr) {
+        std::fprintf(stderr, "linvx: spatial diag: cannot open %s\n", prefix.c_str());
+        if (lf != nullptr) std::fclose(lf);
+        if (sf != nullptr) std::fclose(sf);
+        if (tf != nullptr) std::fclose(tf);
+        return;
+    }
+    std::fprintf(lf, "t_ms,bank,slot,weight,px,py,pz,r0x,r0y,r0z,r1x,r1y,r1z,r2x,r2y,r2z\n");
+    std::fprintf(sf,
+                 "t_ms,bank,idx,state,type,id,flags,gain,state2,near,far,voice,render_slot,"
+                 "child0,child1,child2,child3,posx,posy,posz,g0,g4,g8,gc,w10,w12,f14,w18,"
+                 "b1d,b1e,b1f,voice_e7,voice_e8,rs_gain,rs_w10,rs_w12,rs_w18,rs_w1a,rs_c1c,rs_c20,own_bank\n");
+    std::fprintf(tf,
+                 "t_ms,ring_idx,f1fe,f1ff,e429,e42a,fceb72,win_active,f201,f202,tls70\n");
+    std::fflush(lf);
+    std::fflush(sf);
+    std::fflush(tf);
+
+    using Clock = std::chrono::steady_clock;
+    auto nextMaps = Clock::now();
+    auto nextSample = Clock::now();
+    const auto start = Clock::now();
+    while (true) {
+        const auto now = Clock::now();
+        if (now >= nextMaps) {
+            refreshSpatialMaps();
+            nextMaps = now + std::chrono::milliseconds(250);
+        }
+        if (now < nextSample) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            continue;
+        }
+        nextSample = now + std::chrono::milliseconds(100);
+        const double tMs = std::chrono::duration<double, std::milli>(now - start).count();
+
+        {
+            std::uint32_t ringIdx = 0, f1fe = 0, f1ff = 0, e429 = 0, e42a = 0;
+            std::uint32_t fceb72 = 0, winActive = 0, f201 = 0, f202 = 0;
+            readU32(0x104c344u, ringIdx);
+            readU8(0x104f1feu, reinterpret_cast<std::uint8_t&>(f1fe));
+            readU8(0x104f1ffu, reinterpret_cast<std::uint8_t&>(f1ff));
+            readU8(0x116e429u, reinterpret_cast<std::uint8_t&>(e429));
+            readU8(0x116e42au, reinterpret_cast<std::uint8_t&>(e42a));
+            readU8(0x00fceb72u, reinterpret_cast<std::uint8_t&>(fceb72));
+            readU8(0x018216b0u, reinterpret_cast<std::uint8_t&>(winActive));
+            readU8(0x104f201u, reinterpret_cast<std::uint8_t&>(f201));
+            readU8(0x104f202u, reinterpret_cast<std::uint8_t&>(f202));
+            std::uint32_t tlsIndex = 0;
+            readU32(0x169cd8cu, tlsIndex);
+            std::string tls;
+            if (tlsIndex < 1024) {
+                for (const auto& [tid, value] : linvx::win32::snapshotThreadTlsWord70(tlsIndex)) {
+                    if (!tls.empty()) tls += ';';
+                    tls += std::to_string(tid) + ":" + std::to_string(value);
+                }
+            }
+            std::fprintf(tf, "%.1f,%u,%u,%u,%u,%u,%u,%u,%u,%u,%s\n",
+                         tMs, ringIdx, f1fe, f1ff, e429, e42a, fceb72, winActive,
+                         f201, f202, tls.c_str());
+            std::fflush(tf);
+        }
+
+        // Listener banks: A=0, B=1, C=2, D=3. Each bank has 20 0x40-byte
+        // matrices; position is at matrix+0x30. Active weights at 0x104c1c0.
+        for (unsigned bank = 0; bank < 4; ++bank) {
+            const std::uintptr_t bankBase = 0x104ac40u + bank * 0x500u;
+            for (unsigned slot = 0; slot < 20; ++slot) {
+                const std::uintptr_t m = bankBase + slot * 0x40u;
+                float weight = 0.0f, px = 0.0f, py = 0.0f, pz = 0.0f;
+                float r0[3]{}, r1[3]{}, r2[3]{};
+                if (!readF32(0x104c1c0u + slot * 4u, weight)) continue;
+                bool ok = true;
+                ok &= readF32(m + 0x30, px);
+                ok &= readF32(m + 0x34, py);
+                ok &= readF32(m + 0x38, pz);
+                for (unsigned i = 0; i < 3; ++i) {
+                    ok &= readF32(m + i * 4u, r0[i]);
+                    ok &= readF32(m + 0x10u + i * 4u, r1[i]);
+                    ok &= readF32(m + 0x20u + i * 4u, r2[i]);
+                }
+                if (!ok) continue;
+                const bool nonZeroPos = px != 0.0f || py != 0.0f || pz != 0.0f;
+                if (weight == 0.0f && !nonZeroPos) continue;
+                std::fprintf(lf,
+                             "%.1f,%u,%u,%.5g,%.5f,%.5f,%.5f,"
+                             "%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f\n",
+                             tMs, bank, slot, weight, px, py, pz, r0[0], r0[1], r0[2],
+                             r1[0], r1[1], r1[2], r2[0], r2[1], r2[2]);
+            }
+        }
+
+        // Sound/voice bank scan: bank table at 0x10476d0, 16 banks of 0x6f40.
+        std::uint32_t bankTable = 0;
+        if (readU32(0x10476d0u, bankTable) && bankTable != 0) {
+            constexpr std::uintptr_t kSoundStride = 0x100;
+            constexpr std::uintptr_t kVoiceStride = 0xF0;
+            for (unsigned bank = 0; bank < 16; ++bank) {
+                const std::uintptr_t bankBase = static_cast<std::uintptr_t>(bankTable) + bank * 0x6f40u;
+                std::uint32_t soundPool = 0, voicePool = 0;
+                if (!readU32(bankBase + 0x6f10u, soundPool) || soundPool == 0) continue;
+                if (!readU32(bankBase + 0x6f14u, voicePool) || voicePool == 0) continue;
+                for (unsigned idx = 0; idx < 256; ++idx) {
+                    const std::uintptr_t s = static_cast<std::uintptr_t>(soundPool) +
+                                             idx * kSoundStride;
+                    if (!spatialReadable(s, kSoundStride)) continue;
+                    std::uint16_t state = 0;
+                    std::uint8_t voice = 0xff;
+                    if (!readU16(s + 6, state) || !readU8(s + 4, voice)) continue;
+                    if (state == 0 || state > 2) continue;
+                    std::uint8_t type = 0, flags = 0, child[4]{0xff, 0xff, 0xff, 0xff};
+                    std::uint8_t renderSlot = 0xff, ownBank = 0xff;
+                    std::uint16_t id = 0;
+                    std::uint16_t state2 = 0;
+                    float gain = 0.0f, near = 0.0f, far = 0.0f;
+                    readU8(s + 0x3b, type);
+                    readU16(s + 0x3c, id);
+                    readU8(s + 0x38, flags);
+                    readF32(s + 0x24, gain);
+                    readU16(s + 0x42, state2);
+                    readU8(s + 0xe8, renderSlot);
+                    for (unsigned i = 0; i < 4; ++i) readU8(s + 0x48 + i, child[i]);
+                    readF32(s + 0xb0, near);
+                    readF32(s + 0xb4, far);
+                    readU8(s + 0x40, ownBank);
+
+                    float posx = 0.0f, posy = 0.0f, posz = 0.0f;
+                    float g0 = 0, g4 = 0, g8 = 0, gc = 0, f14 = 0;
+                    std::uint16_t w10 = 0, w12 = 0, w18 = 0;
+                    std::uint8_t b1d = 0, b1e = 0, b1f = 0, ve7 = 0, ve8 = 0;
+                    if (voice != 0xff) {
+                        const std::uintptr_t v = static_cast<std::uintptr_t>(voicePool) +
+                                                 voice * kVoiceStride;
+                        if (spatialReadable(v, kVoiceStride)) {
+                            readU8(v + 0xe7, ve7);
+                            readU8(v + 0xe8, ve8);
+                            std::uint32_t ringA = 0, ringB = 0;
+                            if (readU32(0x104c544u + (ve7 & 7u) * 8u, ringA) &&
+                                readU32(0x104c548u + (ve7 & 7u) * 8u, ringB) &&
+                                ringA < 3 && ringB < 3) {
+                                const std::uintptr_t pos = v + 0x10u + ringA * 0x10u;
+                                readF32(pos, posx);
+                                readF32(pos + 4, posy);
+                                readF32(pos + 8, posz);
+                                const std::uintptr_t b = v + 0x40u + ringA * 0x20u;
+                                readF32(b, g0);
+                                readF32(b + 4, g4);
+                                readF32(b + 8, g8);
+                                readF32(b + 0xc, gc);
+                                readU16(b + 0x10, w10);
+                                readU16(b + 0x12, w12);
+                                readF32(b + 0x14, f14);
+                                readU16(b + 0x18, w18);
+                                readU8(b + 0x1d, b1d);
+                                readU8(b + 0x1e, b1e);
+                                readU8(b + 0x1f, b1f);
+                            }
+                        }
+                    }
+
+                    float rsGain = 0, rsC1c = 0, rsC20 = 0;
+                    std::uint16_t rsW10 = 0, rsW12 = 0, rsW18 = 0, rsW1a = 0;
+                    if (renderSlot != 0xff &&
+                        spatialReadable(bankBase + renderSlot, 1) &&
+                        *reinterpret_cast<const std::uint8_t*>(bankBase + renderSlot) != 0) {
+                        const std::uintptr_t rs = bankBase + 0xc0u + renderSlot * 0x70u;
+                        if (spatialReadable(rs, 0x70)) {
+                            readF32(rs, rsGain);
+                            readU16(rs + 0x10, rsW10);
+                            readU16(rs + 0x12, rsW12);
+                            readU16(rs + 0x18, rsW18);
+                            readU16(rs + 0x1a, rsW1a);
+                            readF32(rs + 0x1c, rsC1c);
+                            readF32(rs + 0x20, rsC20);
+                        }
+                    }
+
+                    std::fprintf(
+                        sf,
+                        "%.1f,%u,%u,%u,%u,%u,%u,%.5f,%u,%.4f,%.4f,%u,%u,"
+                        "%u,%u,%u,%u,%.4f,%.4f,%.4f,%.5f,%.5f,%.5f,%.5f,"
+                        "%u,%u,%.5f,%u,%u,%u,%u,%u,%u,%.5f,%u,%u,%u,%u,%.5f,%.5f,%u\n",
+                        tMs, bank, idx, state, type, id, flags, gain, state2, near, far,
+                        voice, renderSlot, child[0], child[1], child[2], child[3],
+                        posx, posy, posz, g0, g4, g8, gc, w10, w12, f14, w18,
+                        b1d, b1e, b1f, ve7, ve8, rsGain, rsW10, rsW12, rsW18, rsW1a,
+                        rsC1c, rsC20, ownBank);
+                }
+            }
+        }
+        std::fflush(lf);
+        std::fflush(sf);
+    }
+}
+
+void startSpatialDiagnostics() {
+    const char* path = std::getenv("LINVX_SPATIAL_DIAG");
+    if (path == nullptr || path[0] == '\0') return;
+    const std::string prefix(path);
+    std::thread([prefix] { runSpatialDiagnostics(prefix); }).detach();
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -581,7 +839,10 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     linvx::win32::initProcess();
-    loader.runPendingDllMains();
+    if (!loader.runPendingDllMains()) {
+        std::cerr << "linvx: DLL initialization failed\n";
+        return 1;
+    }
 
     std::cout << "loaded " << loader.images().size() << " image(s):\n";
     for (const auto& image : loader.images()) {
@@ -590,6 +851,7 @@ int main(int argc, char* argv[]) {
     if (!execute) {
         return 0;
     }
+    startSpatialDiagnostics();
 
     std::vector<std::filesystem::path> asiPlugins;
     if (asiEnabled) {

@@ -7,6 +7,7 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
+#include <climits>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -23,9 +24,11 @@
 #include <vector>
 
 #include <fnmatch.h>
+#include <linux/futex.h>
 #include <malloc.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
@@ -587,42 +590,343 @@ std::uint64_t monotonicMs() {
            static_cast<std::uint64_t>(ts.tv_nsec / 1'000'000);
 }
 
+std::uint64_t monotonicNs() {
+    struct timespec ts {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<std::uint64_t>(ts.tv_sec) * 1'000'000'000ULL +
+           static_cast<std::uint64_t>(ts.tv_nsec);
+}
+
+// --- futex-backed synchronization ----------------------------------------------
+
+enum class FutexResult { Woken, Again, TimedOut, Interrupted };
+
+FutexResult futexWait(const std::atomic<std::uint32_t>* word, std::uint32_t expected,
+                      const std::uint64_t* deadlineNs) {
+    struct timespec timeout {};
+    const struct timespec* timeoutPtr = nullptr;
+    if (deadlineNs != nullptr) {
+        const std::uint64_t now = monotonicNs();
+        if (now >= *deadlineNs) return FutexResult::TimedOut;
+        const std::uint64_t remain = *deadlineNs - now;
+        timeout.tv_sec = static_cast<time_t>(remain / 1'000'000'000ULL);
+        timeout.tv_nsec = static_cast<long>(remain % 1'000'000'000ULL);
+        timeoutPtr = &timeout;
+    }
+    const long rc = ::syscall(SYS_futex,
+                              reinterpret_cast<std::atomic<std::uint32_t>*>(
+                                  const_cast<std::atomic<std::uint32_t>*>(word)),
+                              FUTEX_WAIT_PRIVATE, expected, timeoutPtr, nullptr, 0);
+    if (rc == 0) return FutexResult::Woken;
+    if (errno == EAGAIN) return FutexResult::Again;
+    if (errno == ETIMEDOUT) return FutexResult::TimedOut;
+    if (errno == EINTR) return FutexResult::Interrupted;
+    return FutexResult::Again;
+}
+
+std::uint32_t futexWake(const std::atomic<std::uint32_t>* word, std::uint32_t count) {
+    const long rc = ::syscall(SYS_futex,
+                              reinterpret_cast<std::atomic<std::uint32_t>*>(
+                                  const_cast<std::atomic<std::uint32_t>*>(word)),
+                              FUTEX_WAKE_PRIVATE,
+                              static_cast<int>(std::min<std::uint32_t>(count, INT_MAX)),
+                              nullptr, nullptr, 0);
+    return rc > 0 ? static_cast<std::uint32_t>(rc) : 0;
+}
+
+struct KernelTimespec64 {
+    std::int64_t sec = 0;
+    std::int64_t nsec = 0;
+};
+
+struct FutexWaitv32 {
+    std::uint64_t val = 0;
+    std::uint64_t uaddr = 0;
+    std::uint32_t flags = 0;
+    std::uint32_t reserved = 0;
+};
+
+#ifndef SYS_futex_waitv
+#define SYS_futex_waitv 449
+#endif
+#ifndef FUTEX_32
+#define FUTEX_32 2
+#endif
+
+FutexResult futexWaitv(const FutexWaitv32* waiters, std::uint32_t count,
+                       const std::uint64_t* deadlineNs) {
+    KernelTimespec64 timeout {};
+    const KernelTimespec64* timeoutPtr = nullptr;
+    if (deadlineNs != nullptr) {
+        const std::uint64_t now = monotonicNs();
+        if (now >= *deadlineNs) return FutexResult::TimedOut;
+        const std::uint64_t at = *deadlineNs;
+        timeout.sec = static_cast<std::int64_t>(at / 1'000'000'000ULL);
+        timeout.nsec = static_cast<std::int64_t>(at % 1'000'000'000ULL);
+        timeoutPtr = &timeout;
+    }
+    const long rc = ::syscall(SYS_futex_waitv, waiters, count, 0,
+                              reinterpret_cast<const KernelTimespec64*>(timeoutPtr),
+                              CLOCK_MONOTONIC);
+    if (rc == 0) return FutexResult::Woken;
+    if (errno == EAGAIN) return FutexResult::Again;
+    if (errno == ETIMEDOUT) return FutexResult::TimedOut;
+    if (errno == EINTR) return FutexResult::Interrupted;
+    return FutexResult::Again;
+}
+
+constexpr std::uint32_t kMutexAbandonedBit = 0x80000000u;
+constexpr std::uint32_t kMutexOwnerMask = 0x7fffffffu;
+
+std::uint32_t currentWaitThreadId() {
+    if (auto* teb = currentTeb(); teb != nullptr && teb->clientId.uniqueThread != 0) {
+        return teb->clientId.uniqueThread;
+    }
+    return static_cast<std::uint32_t>(::syscall(SYS_gettid));
+}
+
 struct SyncObject {
     enum class Kind { Event, Mutex, Semaphore, Timer } kind = Kind::Event;
-    pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
-    pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
-    bool signaled = false;
-    bool manualReset = false;
-    pthread_t owner{};
-    bool hasOwner = false;
-    int recursion = 0;
-    int count = 0;
-    int maxCount = 0;
-    bool timerArmed = false;
-    bool timerManualReset = false;
-    std::uint64_t timerDueMs = 0;
-    std::int32_t timerPeriodMs = 0;
+    // One atomic word per waitable object:
+    //  event: 0/1; semaphore: count; mutex: owner tid | abandoned bit;
+    //  timer: signaled 0/1.
+    std::atomic<std::uint32_t> word{0};
+    bool manualReset = false;        // event
+    std::atomic<std::uint32_t> recursion{0}; // mutex recursion depth
+    std::uint32_t maxCount = 0;      // semaphore
+    std::atomic<bool> timerArmed{false};
+    std::atomic<bool> timerManualReset{false};
+    std::atomic<std::uint64_t> timerDueNs{0};
+    std::atomic<std::int32_t> timerPeriodMs{0};
+    std::atomic<int> refs{1};
 };
-HandleSet g_syncHandles;
+
+class SyncHandleTable {
+  public:
+    SyncObject* retain(void* handle) {
+        if (handle == nullptr) return nullptr;
+        Shard& shard = shardFor(handle);
+        std::lock_guard lock(shard.mu);
+        auto it = shard.entries.find(handle);
+        if (it == shard.entries.end()) return nullptr;
+        it->second->refs.fetch_add(1, std::memory_order_relaxed);
+        return it->second;
+    }
+    void insert(void* handle, SyncObject* object) {
+        if (handle == nullptr || object == nullptr) return;
+        Shard& shard = shardFor(handle);
+        std::lock_guard lock(shard.mu);
+        shard.entries[handle] = object;
+    }
+    bool remove(void* handle, SyncObject*& object) {
+        if (handle == nullptr) return false;
+        Shard& shard = shardFor(handle);
+        std::lock_guard lock(shard.mu);
+        auto it = shard.entries.find(handle);
+        if (it == shard.entries.end()) return false;
+        object = it->second;
+        shard.entries.erase(it);
+        return true;
+    }
+    bool contains(void* handle) {
+        if (handle == nullptr) return false;
+        Shard& shard = shardFor(handle);
+        std::lock_guard lock(shard.mu);
+        return shard.entries.contains(handle);
+    }
+  private:
+    static constexpr std::size_t kShardCount = 64;
+    struct Shard {
+        std::mutex mu;
+        std::unordered_map<void*, SyncObject*> entries;
+    };
+    static Shard& shardFor(void* handle) {
+        auto x = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(handle));
+        x ^= x >> 16;
+        x *= 0x9e3779b1u;
+        x ^= x >> 15;
+        static Shard shards[kShardCount];
+        return shards[x & (kShardCount - 1)];
+    }
+};
+
+SyncHandleTable g_syncHandles;
+
+void releaseSyncRef(SyncObject* obj) {
+    if (obj == nullptr) return;
+    if (obj->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        delete obj;
+    }
+}
+
+struct SyncRef {
+    SyncObject* obj = nullptr;
+    explicit SyncRef(SyncObject* o) : obj(o) {}
+    ~SyncRef() { releaseSyncRef(obj); }
+    SyncRef(const SyncRef&) = delete;
+    SyncRef& operator=(const SyncRef&) = delete;
+    SyncObject* get() const { return obj; }
+    explicit operator bool() const { return obj != nullptr; }
+};
+
+SyncObject* retainSyncHandle(HANDLE handle) { return g_syncHandles.retain(handle); }
 
 SyncObject* makeSync(SyncObject::Kind kind) {
     auto* obj = new SyncObject();
     obj->kind = kind;
-    g_syncHandles.insert(obj);
+    g_syncHandles.insert(obj, obj);
     return obj;
+}
+
+thread_local std::vector<SyncObject*> g_ownedMutexes;
+
+void recordOwnedMutex(SyncObject* obj) {
+    if (obj == nullptr) return;
+    for (SyncObject* existing : g_ownedMutexes) {
+        if (existing == obj) return;
+    }
+    obj->refs.fetch_add(1, std::memory_order_relaxed);
+    g_ownedMutexes.push_back(obj);
+}
+
+void removeOwnedMutex(SyncObject* obj) {
+    auto it = std::find(g_ownedMutexes.begin(), g_ownedMutexes.end(), obj);
+    if (it != g_ownedMutexes.end()) {
+        g_ownedMutexes.erase(it);
+        releaseSyncRef(obj);
+    }
+}
+
+void abandonOwnedMutexes() {
+    const std::uint32_t tid = currentWaitThreadId();
+    std::vector<SyncObject*> owned;
+    owned.swap(g_ownedMutexes);
+    for (SyncObject* obj : owned) {
+        if (obj == nullptr) continue;
+        std::uint32_t expected = tid;
+        if (obj->word.compare_exchange_strong(expected, kMutexAbandonedBit,
+                                              std::memory_order_acq_rel)) {
+            obj->recursion.store(0, std::memory_order_relaxed);
+            futexWake(&obj->word, 1);
+        }
+        releaseSyncRef(obj);
+    }
+}
+
+void recordTimerSignal(SyncObject* obj) {
+    const std::uint32_t old = obj->word.exchange(1, std::memory_order_acq_rel);
+    if (old == 0) {
+        futexWake(&obj->word, obj->timerManualReset.load(std::memory_order_relaxed)
+                                   ? UINT_MAX
+                                   : 1u);
+    }
+    const std::int32_t period = obj->timerPeriodMs.load(std::memory_order_relaxed);
+    if (period > 0) {
+        obj->timerDueNs.store(monotonicNs() +
+                                  static_cast<std::uint64_t>(period) * 1'000'000ULL,
+                              std::memory_order_release);
+        obj->timerArmed.store(true, std::memory_order_release);
+    } else {
+        obj->timerArmed.store(false, std::memory_order_release);
+    }
+}
+
+void refreshTimer(SyncObject* obj) {
+    if (obj == nullptr || obj->kind != SyncObject::Kind::Timer) return;
+    if (!obj->timerArmed.load(std::memory_order_acquire)) return;
+    const std::uint64_t due = obj->timerDueNs.load(std::memory_order_acquire);
+    if (monotonicNs() < due) return;
+    if (!obj->timerManualReset.load(std::memory_order_relaxed) &&
+        obj->word.load(std::memory_order_acquire) != 0) {
+        // An auto-reset timer that is still signaled simply remains signaled;
+        // schedule its next period without queueing extra signals.
+        const std::int32_t period = obj->timerPeriodMs.load(std::memory_order_relaxed);
+        if (period > 0) {
+            obj->timerDueNs.store(monotonicNs() +
+                                      static_cast<std::uint64_t>(period) * 1'000'000ULL,
+                                  std::memory_order_release);
+            obj->timerArmed.store(true, std::memory_order_release);
+        } else {
+            obj->timerArmed.store(false, std::memory_order_release);
+        }
+        return;
+    }
+    recordTimerSignal(obj);
 }
 
 struct ThreadObject {
     pthread_t thread{};
     std::atomic<bool> finished{false};
+    std::atomic<std::uint32_t> finishedWord{0};
     DWORD exitCode = 259; // STILL_ACTIVE
     std::atomic<bool> suspended{false};
     std::mutex mu;
     std::condition_variable cv;
     bool tidReady = false;
     DWORD tid = 0;
+    std::atomic<int> priority{0}; // THREAD_PRIORITY_NORMAL
+    std::atomic<bool> boostDisabled{false};
+    std::uintptr_t affinityMask = 0;
+    std::atomic<int> refs{1};
+    ThreadObject* canonical = nullptr;
 };
 HandleSet g_threadHandles;
+std::mutex g_threadLifecycleMu;
+std::unordered_map<DWORD, ThreadObject*> g_threadByTid;
+
+// Linux 5.x sched_attr tail fields are present on current kernels; using a
+// local layout avoids depending on distribution header versions.
+struct LinuxSchedAttr {
+    std::uint32_t size = 0;
+    std::uint32_t sched_policy = 0;
+    std::uint64_t sched_flags = 0;
+    std::int32_t sched_nice = 0;
+    std::uint32_t sched_priority = 0;
+    std::uint64_t sched_runtime = 0;
+    std::uint64_t sched_deadline = 0;
+    std::uint64_t sched_period = 0;
+    std::uint32_t sched_util_min = 0;
+    std::uint32_t sched_util_max = 0;
+};
+
+void setFairSliceForTid(pid_t tid, std::uint64_t sliceNs) {
+    if (tid <= 0) return;
+    LinuxSchedAttr attr{};
+    attr.size = sizeof(attr);
+    if (::syscall(SYS_sched_getattr, tid, &attr, sizeof(attr), 0) != 0) return;
+    if ((attr.sched_policy != SCHED_OTHER && attr.sched_policy != SCHED_BATCH) ||
+        attr.sched_runtime == sliceNs) {
+        return;
+    }
+    attr.size = sizeof(attr);
+    attr.sched_flags &= 0x01u; // SCHED_FLAG_RESET_ON_FORK
+    attr.sched_runtime = sliceNs;
+    (void)::syscall(SYS_sched_setattr, tid, &attr, 0);
+}
+
+void preferCurrentThreadLatencyImpl() {
+    setFairSliceForTid(static_cast<pid_t>(::syscall(SYS_gettid)), 500'000ULL);
+}
+
+ThreadObject* canonicalThreadObj(ThreadObject* obj) {
+    return obj != nullptr && obj->canonical != nullptr ? obj->canonical : obj;
+}
+
+void releaseThreadRef(ThreadObject* obj) {
+    if (obj == nullptr) return;
+    if (obj->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        delete obj;
+    }
+}
+
+ThreadObject* retainThreadHandle(HANDLE handle) {
+    if (handle == nullptr) return nullptr;
+    std::lock_guard lock(g_threadLifecycleMu);
+    if (!g_threadHandles.contains(handle)) return nullptr;
+    auto* obj = canonicalThreadObj(static_cast<ThreadObject*>(handle));
+    obj->refs.fetch_add(1, std::memory_order_relaxed);
+    return obj;
+}
 
 using ThreadProc = DWORD(WINAPI*)(void*);
 
@@ -636,6 +940,9 @@ struct ThreadStart {
 
 extern "C" void* threadTrampoline(void* arg) {
     auto* start = static_cast<ThreadStart*>(arg);
+    // A suspended Windows thread already has a TEB/TLS storage before it is
+    // resumed; publish it before publishing the Linux tid.
+    Teb32* teb = beginWinThreadWithStack(start->stackTop, start->stackLimit);
     {
         // Publish the real Linux tid for CreateThread and honor
         // CREATE_SUSPENDED before the title code starts running.
@@ -655,167 +962,309 @@ extern "C" void* threadTrampoline(void* arg) {
         ss.ss_size = 64 * 1024;
         ::sigaltstack(&ss, nullptr);
     }
-    Teb32* teb = beginWinThreadWithStack(start->stackTop, start->stackLimit);
+    if (g_ctx.loader != nullptr) {
+        g_ctx.loader->notifyThreadAttach();
+    }
     const auto entry = reinterpret_cast<void*>(start->proc);
     const DWORD rc = entry != nullptr ? callThreadProc(entry, start->param) : 0;
-    start->object->exitCode = rc;
-    start->object->finished = true;
+    if (g_ctx.loader != nullptr) {
+        g_ctx.loader->notifyThreadDetach();
+    }
+    ThreadObject* object = start->object;
+    abandonOwnedMutexes();
+    object->exitCode = rc;
+    object->finished.store(true, std::memory_order_release);
+    object->finishedWord.store(1, std::memory_order_release);
+    futexWake(&object->finishedWord, UINT_MAX);
+    {
+        std::lock_guard lock(g_threadLifecycleMu);
+        auto it = g_threadByTid.find(object->tid);
+        if (it != g_threadByTid.end() && it->second == object) {
+            g_threadByTid.erase(it);
+        }
+    }
     delete start;
     endWinThread(teb);
+    releaseThreadRef(object); // running-thread reference
+    releaseThreadRef(object); // registry/map reference
     return nullptr;
 }
 
-void destroySync(SyncObject* obj) {
-    pthread_mutex_destroy(&obj->mutex);
-    pthread_cond_destroy(&obj->cond);
-    delete obj;
+enum class TakeResult { No, Yes, Abandoned };
+
+struct WaitEntry {
+    SyncObject* sync = nullptr;
+    ThreadObject* thread = nullptr;
+};
+
+std::atomic<std::uint32_t>* waitWord(const WaitEntry& entry) {
+    if (entry.sync != nullptr) return &entry.sync->word;
+    return &entry.thread->finishedWord;
 }
 
-// Non-blocking acquire attempt with Win32 semantics. Caller holds no lock.
-bool tryAcquire(SyncObject* obj) {
-    PthreadMutexLock lock(&obj->mutex);
-    switch (obj->kind) {
-    case SyncObject::Kind::Event:
-        return obj->signaled;
-    case SyncObject::Kind::Semaphore:
-        if (obj->count > 0) {
-            --obj->count;
-            obj->signaled = obj->count > 0;
-            return true;
-        }
-        return false;
-    case SyncObject::Kind::Mutex:
-        if (!obj->hasOwner) {
-            obj->hasOwner = true;
-            obj->owner = pthread_self();
-            obj->recursion = 1;
-            obj->signaled = false;
-            return true;
-        }
-        if (pthread_equal(obj->owner, pthread_self())) {
-            ++obj->recursion;
-            return true;
-        }
-        return false;
+void refreshWaitEntry(const WaitEntry& entry) {
+    if (entry.sync != nullptr && entry.sync->kind == SyncObject::Kind::Timer) {
+        refreshTimer(entry.sync);
     }
-    return false;
 }
 
-bool syncReady(SyncObject* obj) {
-    PthreadMutexLock lock(&obj->mutex);
-    switch (obj->kind) {
+bool waitReadyAt(const WaitEntry& entry, std::uint32_t value, std::uint32_t tid) {
+    if (entry.thread != nullptr) {
+        return value != 0;
+    }
+    const SyncObject* sync = entry.sync;
+    switch (sync->kind) {
     case SyncObject::Kind::Event:
-        return obj->signaled;
+        return value != 0;
     case SyncObject::Kind::Semaphore:
-        return obj->count > 0;
+        return value != 0;
     case SyncObject::Kind::Mutex:
-        return !obj->hasOwner || pthread_equal(obj->owner, pthread_self());
+        return (value & kMutexOwnerMask) == 0 || (value & kMutexOwnerMask) == tid;
     case SyncObject::Kind::Timer:
-        return obj->timerArmed && monotonicMs() >= obj->timerDueMs;
+        return value != 0;
     }
     return false;
 }
 
-DWORD waitSync(SyncObject* obj, DWORD timeoutMs) {
-    const bool finite = timeoutMs != 0xffffffffu;
-    const std::uint64_t deadline = finite ? monotonicMs() + timeoutMs : 0;
-    PthreadMutexLock lock(&obj->mutex);
-    for (;;) {
-        bool ready = false;
-        switch (obj->kind) {
-        case SyncObject::Kind::Event:
-            if (obj->signaled) {
-                ready = true;
-                if (!obj->manualReset) {
-                    obj->signaled = false; // auto-reset event consumed
-                }
-            }
-            break;
-        case SyncObject::Kind::Semaphore:
-            if (obj->count > 0) {
-                --obj->count;
-                obj->signaled = obj->count > 0;
-                ready = true;
-            }
-            break;
-        case SyncObject::Kind::Mutex:
-            if (!obj->hasOwner || pthread_equal(obj->owner, pthread_self())) {
-                if (!obj->hasOwner) {
-                    obj->hasOwner = true;
-                    obj->owner = pthread_self();
-                    obj->recursion = 1;
-                    obj->signaled = false;
-                } else {
-                    ++obj->recursion;
-                }
-                ready = true;
-            }
-            break;
-        case SyncObject::Kind::Timer:
-            if (obj->timerArmed && monotonicMs() >= obj->timerDueMs) {
-                obj->signaled = true;
-                if (!obj->timerManualReset) {
-                    obj->timerArmed = false;
-                } else if (obj->timerPeriodMs > 0) {
-                    obj->timerDueMs = monotonicMs() +
-                                      static_cast<std::uint64_t>(obj->timerPeriodMs);
-                }
-                ready = true;
-            }
-            break;
+TakeResult tryTakeEntry(const WaitEntry& entry, std::uint32_t tid) {
+    if (entry.thread != nullptr) {
+        return entry.thread->finishedWord.load(std::memory_order_acquire) != 0 ? TakeResult::Yes
+                                                                               : TakeResult::No;
+    }
+    SyncObject* sync = entry.sync;
+    switch (sync->kind) {
+    case SyncObject::Kind::Event:
+        if (sync->manualReset) {
+            return sync->word.load(std::memory_order_acquire) != 0 ? TakeResult::Yes
+                                                                   : TakeResult::No;
+        } else {
+            std::uint32_t expected = 1;
+            return sync->word.compare_exchange_strong(expected, 0, std::memory_order_acq_rel,
+                                                      std::memory_order_acquire)
+                       ? TakeResult::Yes
+                       : TakeResult::No;
         }
-        if (ready) {
-            return 0; // WAIT_OBJECT_0
+    case SyncObject::Kind::Semaphore: {
+        std::uint32_t value = sync->word.load(std::memory_order_acquire);
+        while (value != 0) {
+            if (sync->word.compare_exchange_weak(value, value - 1,
+                                                 std::memory_order_acq_rel,
+                                                 std::memory_order_acquire)) {
+                return TakeResult::Yes;
+            }
+        }
+        return TakeResult::No;
+    }
+    case SyncObject::Kind::Mutex: {
+        std::uint32_t value = sync->word.load(std::memory_order_acquire);
+        if ((value & kMutexOwnerMask) == tid) {
+            sync->recursion.fetch_add(1, std::memory_order_relaxed);
+            return TakeResult::Yes;
+        }
+        if ((value & kMutexOwnerMask) != 0) {
+            return TakeResult::No;
+        }
+        const bool wasAbandoned = (value & kMutexAbandonedBit) != 0;
+        if (sync->word.compare_exchange_strong(value, tid, std::memory_order_acq_rel,
+                                               std::memory_order_acquire)) {
+            sync->recursion.store(1, std::memory_order_relaxed);
+            recordOwnedMutex(sync);
+            return wasAbandoned ? TakeResult::Abandoned : TakeResult::Yes;
+        }
+        return TakeResult::No;
+    }
+    case SyncObject::Kind::Timer:
+        refreshTimer(sync);
+        if (sync->timerManualReset.load(std::memory_order_relaxed)) {
+            return sync->word.load(std::memory_order_acquire) != 0 ? TakeResult::Yes
+                                                                   : TakeResult::No;
+        } else {
+            std::uint32_t expected = 1;
+            return sync->word.compare_exchange_strong(expected, 0, std::memory_order_acq_rel,
+                                                      std::memory_order_acquire)
+                       ? TakeResult::Yes
+                       : TakeResult::No;
+        }
+    }
+    return TakeResult::No;
+}
+
+void releaseMutexTake(SyncObject* sync, std::uint32_t tid) {
+    if (sync == nullptr) return;
+    const std::uint32_t recursion = sync->recursion.load(std::memory_order_relaxed);
+    if (recursion > 1) {
+        sync->recursion.store(recursion - 1, std::memory_order_relaxed);
+        return;
+    }
+    sync->recursion.store(0, std::memory_order_relaxed);
+    std::uint32_t expected = tid;
+    if (sync->word.compare_exchange_strong(expected, 0, std::memory_order_acq_rel,
+                                           std::memory_order_acquire)) {
+        futexWake(&sync->word, 1);
+        removeOwnedMutex(sync);
+    }
+}
+
+void untakeEntry(const WaitEntry& entry, TakeResult taken) {
+    if (taken == TakeResult::No || entry.sync == nullptr) return;
+    SyncObject* sync = entry.sync;
+    switch (sync->kind) {
+    case SyncObject::Kind::Event:
+        if (!sync->manualReset) {
+            sync->word.store(1, std::memory_order_release);
+            futexWake(&sync->word, 1);
+        }
+        break;
+    case SyncObject::Kind::Semaphore: {
+        std::uint32_t value = sync->word.load(std::memory_order_acquire);
+        while (value < sync->maxCount) {
+            if (sync->word.compare_exchange_weak(value, value + 1, std::memory_order_acq_rel,
+                                                 std::memory_order_acquire)) {
+                futexWake(&sync->word, 1);
+                break;
+            }
+        }
+        break;
+    }
+    case SyncObject::Kind::Mutex:
+        if (taken == TakeResult::Abandoned) {
+            sync->recursion.store(0, std::memory_order_relaxed);
+            sync->word.store(kMutexAbandonedBit, std::memory_order_release);
+            futexWake(&sync->word, 1);
+            removeOwnedMutex(sync);
+        } else {
+            releaseMutexTake(sync, currentWaitThreadId());
+        }
+        break;
+    case SyncObject::Kind::Timer:
+        if (!sync->timerManualReset.load(std::memory_order_relaxed)) {
+            sync->word.store(1, std::memory_order_release);
+            futexWake(&sync->word, 1);
+        }
+        break;
+    }
+}
+
+void wakeSatisfiedEntry(const WaitEntry& entry, std::uint32_t tid) {
+    if (entry.sync == nullptr && entry.thread == nullptr) return;
+    const std::uint32_t value = waitWord(entry)->load(std::memory_order_acquire);
+    if (!waitReadyAt(entry, value, tid)) return;
+    bool all = entry.thread != nullptr;
+    if (entry.sync != nullptr) {
+        if (entry.sync->kind == SyncObject::Kind::Event && entry.sync->manualReset) all = true;
+        if (entry.sync->kind == SyncObject::Kind::Timer &&
+            entry.sync->timerManualReset.load(std::memory_order_relaxed)) {
+            all = true;
+        }
+    }
+    futexWake(waitWord(entry), all ? UINT_MAX : 1u);
+}
+
+// Shared wait engine for WaitForSingleObject/WaitForMultipleObjects. Entries
+// are already resolved/retained by the caller. Returns WAIT_OBJECT_0,
+// WAIT_ABANDONED_0, WAIT_TIMEOUT, or 0xffffffff (WAIT_FAILED).
+DWORD waitForEntries(const WaitEntry* entries, DWORD count, bool waitAll, DWORD timeoutMs,
+                     bool& abandonedResult) {
+    abandonedResult = false;
+    if (count == 0 || count > 64 || entries == nullptr) {
+        setError(kErrorInvalidParameter);
+        return 0xffffffffu;
+    }
+    const bool infinite = timeoutMs == 0xffffffffu;
+    const std::uint64_t deadline =
+        infinite ? 0 : monotonicNs() + static_cast<std::uint64_t>(timeoutMs) * 1'000'000ULL;
+    const std::uint32_t tid = currentWaitThreadId();
+    for (;;) {
+        for (DWORD i = 0; i < count; ++i) {
+            refreshWaitEntry(entries[i]);
+        }
+        bool retryNow = false;
+        if (!waitAll) {
+            for (DWORD i = 0; i < count; ++i) {
+                const TakeResult result = tryTakeEntry(entries[i], tid);
+                if (result == TakeResult::Yes || result == TakeResult::Abandoned) {
+                    abandonedResult = result == TakeResult::Abandoned;
+                    // Pass on wakes to other objects that are also satisfied.
+                    for (DWORD j = 0; j < count; ++j) {
+                        if (j != i) wakeSatisfiedEntry(entries[j], tid);
+                    }
+                    return abandonedResult ? (0x80u + i) : i;
+                }
+            }
+        } else {
+            TakeResult taken[64]{};
+            bool allTaken = true;
+            bool anyAbandoned = false;
+            for (DWORD i = 0; i < count; ++i) {
+                taken[i] = tryTakeEntry(entries[i], tid);
+                if (taken[i] == TakeResult::No) {
+                    allTaken = false;
+                    break;
+                }
+                if (taken[i] == TakeResult::Abandoned) anyAbandoned = true;
+            }
+            if (allTaken) {
+                abandonedResult = anyAbandoned;
+                return anyAbandoned ? 0x80u : 0u;
+            }
+            for (DWORD i = 0; i < count; ++i) {
+                if (taken[i] != TakeResult::No) untakeEntry(entries[i], taken[i]);
+            }
         }
         if (timeoutMs == 0) {
             return 258; // WAIT_TIMEOUT
         }
-        const std::uint64_t now = monotonicMs();
-        if (finite && now >= deadline) {
-            return 258; // WAIT_TIMEOUT
+        if (!infinite && monotonicNs() >= deadline) {
+            for (DWORD i = 0; i < count; ++i) wakeSatisfiedEntry(entries[i], tid);
+            return 258;
         }
-        bool timedWait = finite;
-        std::uint64_t waitMs = finite ? deadline - now : 0;
-        if (obj->kind == SyncObject::Kind::Timer && obj->timerArmed) {
-            const std::uint64_t timerNow = monotonicMs();
-            const std::uint64_t remain =
-                obj->timerDueMs > timerNow ? obj->timerDueMs - timerNow : 0;
-            if (!timedWait || remain < waitMs) {
-                waitMs = remain;
-                timedWait = true;
+        FutexWaitv32 waiters[64]{};
+        std::uint32_t waiterCount = 0;
+        std::uint64_t wakeDeadline = infinite ? 0 : deadline;
+        bool hasDeadline = !infinite;
+        for (DWORD i = 0; i < count; ++i) {
+            const WaitEntry& entry = entries[i];
+            const std::uint32_t value = waitWord(entry)->load(std::memory_order_acquire);
+            if (waitReadyAt(entry, value, tid)) {
+                // A take attempt lost a race with another waiter; retry
+                // instead of sleeping on a word that is already ready.
+                retryNow = true;
+                break;
             }
-        }
-        if (timedWait) {
-            struct timespec wake {};
-            clock_gettime(CLOCK_REALTIME, &wake);
-            wake.tv_sec += static_cast<time_t>(waitMs / 1000);
-            wake.tv_nsec += static_cast<long>(waitMs % 1000) * 1'000'000L;
-            if (wake.tv_nsec >= 1'000'000'000L) {
-                wake.tv_sec += 1;
-                wake.tv_nsec -= 1'000'000'000L;
+            if (entry.sync != nullptr && entry.sync->kind == SyncObject::Kind::Timer &&
+                entry.sync->timerArmed.load(std::memory_order_acquire)) {
+                const std::uint64_t due = entry.sync->timerDueNs.load(std::memory_order_acquire);
+                if (!hasDeadline || due < wakeDeadline) {
+                    wakeDeadline = due;
+                    hasDeadline = true;
+                }
             }
-            (void)pthread_cond_timedwait(&obj->cond, &obj->mutex, &wake);
-        } else {
-            pthread_cond_wait(&obj->cond, &obj->mutex);
+            waiters[waiterCount].val = value;
+            waiters[waiterCount].uaddr =
+                static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(waitWord(entry)));
+            waiters[waiterCount].flags = FUTEX_32 | FUTEX_PRIVATE_FLAG;
+            waiters[waiterCount].reserved = 0;
+            ++waiterCount;
         }
+        if (retryNow) {
+            sched_yield();
+            continue;
+        }
+        if (waiterCount == 0) {
+            continue;
+        }
+        const FutexResult result = futexWaitv(waiters, waiterCount,
+                                              hasDeadline ? &wakeDeadline : nullptr);
+        if (result == FutexResult::TimedOut) {
+            // Loop to re-check timers and the caller's deadline.
+            continue;
+        }
+        // Woken / Again / Interrupted: re-check all objects.
     }
 }
 
 bool isRegistered(HandleSet& set, void* handle) {
     return set.contains(handle);
-}
-
-// --- TLS (pthread keys, one per Windows TLS index) ---------------------------
-
-constexpr std::size_t kTlsSlots = 108;
-pthread_key_t g_tlsKeys[kTlsSlots]{};
-bool g_tlsUsed[kTlsSlots]{};
-std::once_flag g_tlsOnce;
-
-void initTlsKeys() {
-    for (std::size_t i = 0; i < kTlsSlots; ++i) {
-        pthread_key_create(&g_tlsKeys[i], nullptr);
-    }
 }
 
 // --- critical sections (side table: the Win32 struct stays 24 bytes) --------
@@ -915,6 +1364,19 @@ CritSecState* critState(void* cs, bool create) {
     g_critSecs.emplace(cs, state);
     LINVX_CRIT_EVENT(cs, 7, 0, raw);
     return cacheState(raw);
+}
+
+void syncCritSecFieldsLocked(void* cs, const CritSecState& state) {
+    auto* section = static_cast<WinCriticalSection*>(cs);
+    if (section == nullptr) return;
+    const bool locked = state.locked.load(std::memory_order_relaxed) != 0;
+    const std::uint32_t depth = state.depth.load(std::memory_order_relaxed);
+    const std::uint32_t owner = state.ownerTid.load(std::memory_order_relaxed);
+    section->lockCount = static_cast<std::int32_t>(locked ? depth - 1u : 0xffffffffu);
+    section->recursionCount = static_cast<std::int32_t>(locked ? depth : 0u);
+    section->owningThread = locked
+        ? reinterpret_cast<void*>(static_cast<std::uintptr_t>(owner))
+        : nullptr;
 }
 
 #ifdef LINVX_FREEZE_DIAGNOSTICS
@@ -1138,12 +1600,22 @@ extern "C" DWORD WINAPI GetTickCount() {
     return static_cast<DWORD>((ts.tv_sec * 1000LL + ts.tv_nsec / 1'000'000) & 0xffffffffLL);
 }
 
+// Windows and Wine use a 10 MHz (100 ns) performance-counter timebase.
+constexpr std::int64_t kPerformanceFrequency = 10'000'000LL;
+
+std::int64_t performanceCounterNow() {
+    struct timespec ts {};
+    clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+    return static_cast<std::int64_t>(ts.tv_sec) * kPerformanceFrequency +
+           static_cast<std::int64_t>(ts.tv_nsec) / 100LL;
+}
+
 extern "C" BOOL WINAPI QueryPerformanceFrequency(std::int64_t* frequency) {
     if (frequency == nullptr) {
         setError(kErrorInvalidParameter);
         return kFalse;
     }
-    *frequency = 1'000'000'000LL;
+    *frequency = kPerformanceFrequency;
     return kTrue;
 }
 
@@ -1152,21 +1624,17 @@ extern "C" BOOL WINAPI QueryPerformanceCounter(std::int64_t* counter) {
         setError(kErrorInvalidParameter);
         return kFalse;
     }
-    struct timespec ts {};
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    *counter = ts.tv_sec * 1'000'000'000LL + ts.tv_nsec;
+    *counter = performanceCounterNow();
     return kTrue;
 }
 
 extern "C" std::int32_t WINAPI NtQueryPerformanceCounter(std::int64_t* counter,
                                                          std::int64_t* frequency) {
     if (counter != nullptr) {
-        struct timespec ts {};
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        *counter = ts.tv_sec * 1'000'000'000LL + ts.tv_nsec;
+        *counter = performanceCounterNow();
     }
     if (frequency != nullptr) {
-        *frequency = 1'000'000'000LL;
+        *frequency = kPerformanceFrequency;
     }
     return 0; // STATUS_SUCCESS
 }
@@ -1178,7 +1646,8 @@ extern "C" void WINAPI Sleep(DWORD milliseconds) {
     }
     struct timespec ts {static_cast<time_t>(milliseconds / 1000),
                         static_cast<long>(milliseconds % 1000) * 1'000'000};
-    nanosleep(&ts, nullptr);
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
+    }
 }
 
 extern "C" DWORD WINAPI GetCurrentProcessId() { return static_cast<DWORD>(::getpid()); }
@@ -1219,115 +1688,206 @@ extern "C" void WINAPI OutputDebugStringA(const char* text) {
     }
 }
 
-// --- TLS ---------------------------------------------------------------------
+// --- TLS / fiber-local storage -------------------------------------------------
+
+constexpr std::size_t kTlsMaxSlots = 1088; // 64 direct + 1024 expansion
+constexpr std::size_t kFlsMaxSlots = 128;
+
+struct LocalValueSlot {
+    void* value = nullptr;
+    std::uint32_t generation = 0;
+};
+struct HostLocalStorage {
+    LocalValueSlot tls[kTlsMaxSlots];
+    LocalValueSlot fls[kFlsMaxSlots];
+};
+thread_local HostLocalStorage g_hostLocalStorage;
+
+std::mutex g_tlsStateMu;
+std::uint32_t g_tlsGeneration[kTlsMaxSlots]{};
+std::uint32_t g_flsGeneration[kFlsMaxSlots]{};
+void* g_flsCallbacks[kFlsMaxSlots]{};
+std::mutex g_flsStateMu;
+std::unordered_set<HostLocalStorage*> g_liveThreadStorage;
+thread_local bool g_threadStorageRegistered = false;
+
+void ensureThreadStorageRegistered() {
+    if (g_threadStorageRegistered) return;
+    g_threadStorageRegistered = true;
+    std::lock_guard lock(g_flsStateMu);
+    g_liveThreadStorage.insert(&g_hostLocalStorage);
+}
+
+void invokeFlsCallback(void* callback, void* value) {
+    if (callback == nullptr || value == nullptr) return;
+    std::uint32_t args[1] = {
+        static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(value))};
+    (void)callTitleStdcall(callback, args, 1);
+}
 
 extern "C" DWORD WINAPI TlsAlloc() {
-    std::call_once(g_tlsOnce, initTlsKeys);
-    std::lock_guard lock(g_mu);
-    for (std::size_t i = 0; i < kTlsSlots; ++i) {
-        if (!g_tlsUsed[i]) {
-            g_tlsUsed[i] = true;
+    std::lock_guard lock(g_tlsStateMu);
+    // Index 0 is reserved by Windows/Wine; dynamic indices start at 1.
+    for (std::size_t i = 1; i < kTlsMaxSlots; ++i) {
+        if ((g_tlsGeneration[i] & 1u) == 0) {
+            const std::uint32_t next = g_tlsGeneration[i] + 1;
+            g_tlsGeneration[i] = next;
+            g_hostLocalStorage.tls[i] = LocalValueSlot{nullptr, next};
             return static_cast<DWORD>(i);
         }
     }
-    setError(8); // ERROR_NOT_ENOUGH_MEMORY
+    setError(259); // ERROR_NO_MORE_ITEMS
     return 0xffffffffu;
 }
 
 extern "C" BOOL WINAPI TlsFree(DWORD index) {
-    if (index >= kTlsSlots) {
+    if (index >= kTlsMaxSlots) {
         setError(kErrorInvalidParameter);
         return kFalse;
     }
-    std::call_once(g_tlsOnce, initTlsKeys);
-    pthread_setspecific(g_tlsKeys[index], nullptr);
-    std::lock_guard lock(g_mu);
-    g_tlsUsed[index] = false;
+    std::lock_guard lock(g_tlsStateMu);
+    if (index == 0 || (g_tlsGeneration[index] & 1u) == 0) {
+        setError(kErrorInvalidParameter);
+        return kFalse;
+    }
+    g_tlsGeneration[index] += 1; // advance to even (free)
+    g_hostLocalStorage.tls[index] = LocalValueSlot{};
     return kTrue;
 }
 
 extern "C" BOOL WINAPI TlsSetValue(DWORD index, void* value) {
-    if (index >= kTlsSlots) {
+    if (index >= kTlsMaxSlots) {
         setError(kErrorInvalidParameter);
         return kFalse;
     }
-    std::call_once(g_tlsOnce, initTlsKeys);
-    if (pthread_setspecific(g_tlsKeys[index], value) != 0) {
-        setErrorFromErrno();
-        return kFalse;
+    if (index != 0) {
+        std::lock_guard lock(g_tlsStateMu);
+        if ((g_tlsGeneration[index] & 1u) == 0) {
+            setError(kErrorInvalidParameter);
+            return kFalse;
+        }
+        g_hostLocalStorage.tls[index] = LocalValueSlot{value, g_tlsGeneration[index]};
+    } else {
+        g_hostLocalStorage.tls[0] = LocalValueSlot{value, 1};
     }
     return kTrue;
 }
 
 extern "C" void* WINAPI TlsGetValue(DWORD index) {
-    if (index >= kTlsSlots) {
+    setError(kErrorSuccess);
+    if (index >= kTlsMaxSlots) {
         setError(kErrorInvalidParameter);
         return nullptr;
     }
-    std::call_once(g_tlsOnce, initTlsKeys);
-    void* value = pthread_getspecific(g_tlsKeys[index]);
-    return value;
-}
-
-// --- fiber local storage (FLS): MSVC CRT thread data lives here ---------------
-
-constexpr std::size_t kFlsSlots = 128;
-pthread_key_t g_flsKeys[kFlsSlots]{};
-bool g_flsUsed[kFlsSlots]{};
-std::once_flag g_flsOnce;
-
-void initFlsKeys() {
-    for (std::size_t i = 0; i < kFlsSlots; ++i) {
-        pthread_key_create(&g_flsKeys[i], nullptr);
+    if (index == 0) {
+        return g_hostLocalStorage.tls[0].value;
     }
+    std::lock_guard lock(g_tlsStateMu);
+    const std::uint32_t generation = g_tlsGeneration[index];
+    if ((generation & 1u) == 0) return nullptr;
+    const LocalValueSlot& slot = g_hostLocalStorage.tls[index];
+    return slot.generation == generation ? slot.value : nullptr;
 }
 
 extern "C" DWORD WINAPI FlsAlloc(void* callback) {
-    (void)callback; // destructor callback is not invoked in this milestone
-    std::call_once(g_flsOnce, initFlsKeys);
-    std::lock_guard lock(g_mu);
-    for (std::size_t i = 0; i < kFlsSlots; ++i) {
-        if (!g_flsUsed[i]) {
-            g_flsUsed[i] = true;
+    ensureThreadStorageRegistered();
+    std::lock_guard lock(g_flsStateMu);
+    // FLS index 0 is prohibited by Windows/Wine.
+    for (std::size_t i = 1; i < kFlsMaxSlots; ++i) {
+        if ((g_flsGeneration[i] & 1u) == 0) {
+            const std::uint32_t next = g_flsGeneration[i] + 1;
+            g_flsGeneration[i] = next;
+            g_flsCallbacks[i] = callback;
+            g_hostLocalStorage.fls[i] = LocalValueSlot{nullptr, next};
             return static_cast<DWORD>(i);
         }
     }
-    setError(8);
+    setError(8); // ERROR_NOT_ENOUGH_MEMORY
     return 0xffffffffu; // FLS_OUT_OF_INDEXES
 }
 
 extern "C" BOOL WINAPI FlsFree(DWORD index) {
-    if (index >= kFlsSlots) {
+    if (index == 0 || index >= kFlsMaxSlots) {
         setError(kErrorInvalidParameter);
         return kFalse;
     }
-    std::call_once(g_flsOnce, initFlsKeys);
-    pthread_setspecific(g_flsKeys[index], nullptr);
-    std::lock_guard lock(g_mu);
-    g_flsUsed[index] = false;
+    std::vector<std::pair<void*, void*>> callbacks;
+    {
+        std::lock_guard lock(g_flsStateMu);
+        if ((g_flsGeneration[index] & 1u) == 0) {
+            setError(kErrorInvalidParameter);
+            return kFalse;
+        }
+        const std::uint32_t oldGeneration = g_flsGeneration[index];
+        void* callback = g_flsCallbacks[index];
+        g_flsGeneration[index] += 1;
+        g_flsCallbacks[index] = nullptr;
+        for (HostLocalStorage* storage : g_liveThreadStorage) {
+            LocalValueSlot& slot = storage->fls[index];
+            if (slot.value != nullptr && slot.generation == oldGeneration) {
+                callbacks.emplace_back(callback, slot.value);
+                slot = LocalValueSlot{};
+            }
+        }
+    }
+    for (const auto& [callback, value] : callbacks) {
+        invokeFlsCallback(callback, value);
+    }
     return kTrue;
 }
 
 extern "C" BOOL WINAPI FlsSetValue(DWORD index, void* value) {
-    if (index >= kFlsSlots) {
+    if (index == 0 || index >= kFlsMaxSlots) {
         setError(kErrorInvalidParameter);
         return kFalse;
     }
-    std::call_once(g_flsOnce, initFlsKeys);
-    if (pthread_setspecific(g_flsKeys[index], value) != 0) {
-        setErrorFromErrno();
+    ensureThreadStorageRegistered();
+    std::lock_guard lock(g_flsStateMu);
+    const std::uint32_t generation = g_flsGeneration[index];
+    if ((generation & 1u) == 0) {
+        setError(kErrorInvalidParameter);
         return kFalse;
     }
+    g_hostLocalStorage.fls[index] = LocalValueSlot{value, generation};
     return kTrue;
 }
 
 extern "C" void* WINAPI FlsGetValue(DWORD index) {
-    if (index >= kFlsSlots) {
+    if (index == 0 || index >= kFlsMaxSlots) {
         setError(kErrorInvalidParameter);
         return nullptr;
     }
-    std::call_once(g_flsOnce, initFlsKeys);
-    return pthread_getspecific(g_flsKeys[index]);
+    std::lock_guard lock(g_flsStateMu);
+    const std::uint32_t generation = g_flsGeneration[index];
+    setError(kErrorSuccess);
+    if ((generation & 1u) == 0) return nullptr;
+    const LocalValueSlot& slot = g_hostLocalStorage.fls[index];
+    return slot.generation == generation ? slot.value : nullptr;
+}
+
+void runThreadFlsCleanupImpl() {
+    // Flush this thread's FLS values before its TEB/TLS storage is freed.
+    std::vector<std::pair<void*, void*>> callbacks;
+    {
+        std::lock_guard lock(g_flsStateMu);
+        for (std::size_t i = 1; i < kFlsMaxSlots; ++i) {
+            LocalValueSlot& slot = g_hostLocalStorage.fls[i];
+            if (slot.value == nullptr || (slot.generation & 1u) == 0) continue;
+            const std::uint32_t generation = g_flsGeneration[i];
+            if (generation != slot.generation) continue;
+            if (void* callback = g_flsCallbacks[i]; callback != nullptr) {
+                callbacks.emplace_back(callback, slot.value);
+            }
+            slot = LocalValueSlot{};
+        }
+        if (g_threadStorageRegistered) {
+            g_liveThreadStorage.erase(&g_hostLocalStorage);
+            g_threadStorageRegistered = false;
+        }
+    }
+    for (const auto& [callback, value] : callbacks) {
+        invokeFlsCallback(callback, value);
+    }
 }
 
 // --- critical sections --------------------------------------------------------
@@ -1346,7 +1906,14 @@ void initCritSec(void* cs, std::uintptr_t spinCount) {
     section->debug = reinterpret_cast<void*>(static_cast<std::uintptr_t>(-1));
     section->lockCount = -1;
     section->spinCount = spinCount;
-    (void)critState(cs, true);
+    if (CritSecState* state = critState(cs, true); state != nullptr) {
+        pthread_mutex_lock(&state->guard);
+        state->locked.store(0, std::memory_order_relaxed);
+        state->depth.store(0, std::memory_order_relaxed);
+        state->ownerTid.store(0, std::memory_order_relaxed);
+        syncCritSecFieldsLocked(cs, *state);
+        pthread_mutex_unlock(&state->guard);
+    }
 }
 
 extern "C" BOOL WINAPI InitializeCriticalSection(void* cs) {
@@ -1367,34 +1934,216 @@ extern "C" BOOL WINAPI InitializeCriticalSectionEx(void* cs, DWORD spin, DWORD) 
 extern "C" void WINAPI Sleep(DWORD);
 extern "C" HANDLE WINAPI CreateSemaphoreA(void*, std::int32_t, std::int32_t, const char*);
 
-extern "C" void WINAPI InitializeSRWLock(void* lock) {
-    *static_cast<std::uintptr_t*>(lock) = 0;
+extern "C" void WINAPI EnterCriticalSection(void* cs);
+extern "C" void WINAPI LeaveCriticalSection(void* cs);
+
+// --- slim reader/writer locks and condition variables -------------------------
+
+constexpr std::uint32_t kSrwExclusive = 1u << 0;
+constexpr std::uint32_t kSrwWriterOne = 1u << 1;
+constexpr std::uint32_t kSrwWriterMask = 0x0000fffeu;
+constexpr std::uint32_t kSrwReaderOne = 1u << 16;
+constexpr std::uint32_t kSrwReaderMask = 0xffff0000u;
+
+std::atomic<std::uint32_t>* srwWord(volatile void* lock) {
+    return reinterpret_cast<std::atomic<std::uint32_t>*>(
+        const_cast<void*>(static_cast<const volatile void*>(lock)));
 }
-extern "C" void WINAPI AcquireSRWLockExclusive(volatile std::uintptr_t* lock) {
-    while (__sync_lock_test_and_set(lock, 1) != 0) {
-        while (*lock != 0) {
-            sched_yield();
+
+void releaseSrwExclusive(volatile void* lock) {
+    auto* state = srwWord(lock);
+    std::uint32_t expected = kSrwExclusive;
+    if (state->compare_exchange_strong(expected, 0, std::memory_order_release,
+                                       std::memory_order_relaxed)) {
+        return;
+    }
+    std::uint32_t value = state->load(std::memory_order_acquire);
+    for (;;) {
+        const std::uint32_t next = value & ~kSrwExclusive;
+        if (state->compare_exchange_weak(value, next, std::memory_order_acq_rel,
+                                         std::memory_order_acquire)) {
+            futexWake(state, UINT_MAX);
+            return;
         }
     }
 }
+
+void releaseSrwShared(volatile void* lock) {
+    auto* state = srwWord(lock);
+    const std::uint32_t previous = state->fetch_sub(kSrwReaderOne, std::memory_order_acq_rel);
+    const std::uint32_t next = previous - kSrwReaderOne;
+    if ((next & kSrwReaderMask) == 0 && (next & kSrwWriterMask) != 0) {
+        futexWake(state, UINT_MAX);
+    }
+}
+
+extern "C" void WINAPI InitializeSRWLock(void* lock) {
+    if (lock == nullptr) return;
+    srwWord(lock)->store(0, std::memory_order_release);
+}
+extern "C" void WINAPI AcquireSRWLockExclusive(volatile std::uintptr_t* lock) {
+    if (lock == nullptr) return;
+    auto* state = srwWord(lock);
+    std::uint32_t value = state->load(std::memory_order_relaxed);
+    if (value == 0 &&
+        state->compare_exchange_strong(value, kSrwExclusive, std::memory_order_acquire,
+                                       std::memory_order_relaxed)) {
+        return;
+    }
+    state->fetch_add(kSrwWriterOne, std::memory_order_acq_rel);
+    for (;;) {
+        value = state->load(std::memory_order_acquire);
+        if ((value & (kSrwExclusive | kSrwReaderMask)) == 0) {
+            const std::uint32_t next = (value - kSrwWriterOne) | kSrwExclusive;
+            if (state->compare_exchange_weak(value, next, std::memory_order_acq_rel,
+                                             std::memory_order_acquire)) {
+                return;
+            }
+            continue;
+        }
+        futexWait(state, value, nullptr);
+    }
+}
 extern "C" void WINAPI ReleaseSRWLockExclusive(volatile std::uintptr_t* lock) {
-    __sync_lock_release(lock);
+    if (lock == nullptr) return;
+    releaseSrwExclusive(lock);
 }
 extern "C" void WINAPI AcquireSRWLockShared(volatile std::uintptr_t* lock) {
-    AcquireSRWLockExclusive(lock);
+    if (lock == nullptr) return;
+    auto* state = srwWord(lock);
+    for (;;) {
+        std::uint32_t value = state->load(std::memory_order_acquire);
+        if ((value & (kSrwExclusive | kSrwWriterMask)) == 0) {
+            if (state->compare_exchange_weak(value, value + kSrwReaderOne,
+                                             std::memory_order_acq_rel,
+                                             std::memory_order_acquire)) {
+                return;
+            }
+            continue;
+        }
+        futexWait(state, value, nullptr);
+    }
 }
 extern "C" void WINAPI ReleaseSRWLockShared(volatile std::uintptr_t* lock) {
-    ReleaseSRWLockExclusive(lock);
+    if (lock == nullptr) return;
+    releaseSrwShared(lock);
 }
-extern "C" BOOL WINAPI SleepConditionVariableSRW(void*, volatile std::uintptr_t* lock, DWORD ms,
-                                                  DWORD) {
-    ReleaseSRWLockExclusive(lock);
-    Sleep(ms);
-    AcquireSRWLockExclusive(lock);
+extern "C" BOOL WINAPI TryAcquireSRWLockExclusive(volatile std::uintptr_t* lock) {
+    if (lock == nullptr) return kFalse;
+    auto* state = srwWord(lock);
+    std::uint32_t value = state->load(std::memory_order_relaxed);
+    for (;;) {
+        if ((value & (kSrwExclusive | kSrwReaderMask)) != 0) return kFalse;
+        if (state->compare_exchange_weak(value, value | kSrwExclusive, std::memory_order_acq_rel,
+                                         std::memory_order_relaxed)) {
+            return kTrue;
+        }
+    }
+}
+extern "C" BOOL WINAPI TryAcquireSRWLockShared(volatile std::uintptr_t* lock) {
+    if (lock == nullptr) return kFalse;
+    auto* state = srwWord(lock);
+    std::uint32_t value = state->load(std::memory_order_relaxed);
+    for (;;) {
+        if ((value & (kSrwExclusive | kSrwWriterMask)) != 0) return kFalse;
+        if (state->compare_exchange_weak(value, value + kSrwReaderOne,
+                                         std::memory_order_acq_rel,
+                                         std::memory_order_relaxed)) {
+            return kTrue;
+        }
+    }
+}
+
+extern "C" void WINAPI InitializeConditionVariable(void* cv) {
+    if (cv == nullptr) return;
+    srwWord(cv)->store(0, std::memory_order_release);
+}
+extern "C" void WINAPI WakeConditionVariable(void* cv) {
+    if (cv == nullptr) return;
+    auto* word = srwWord(cv);
+    word->fetch_add(1, std::memory_order_acq_rel);
+    futexWake(word, 1);
+}
+extern "C" void WINAPI WakeAllConditionVariable(void* cv) {
+    if (cv == nullptr) return;
+    auto* word = srwWord(cv);
+    word->fetch_add(1, std::memory_order_acq_rel);
+    futexWake(word, UINT_MAX);
+}
+
+bool waitConditionWord(void* cv, std::uint32_t expected, DWORD ms) {
+    auto* word = srwWord(cv);
+    const bool infinite = ms == 0xffffffffu;
+    const std::uint64_t deadline =
+        infinite ? 0 : monotonicNs() + static_cast<std::uint64_t>(ms) * 1'000'000ULL;
+    for (;;) {
+        if (word->load(std::memory_order_acquire) != expected) return true;
+        if (ms == 0) return false;
+        if (!infinite && monotonicNs() >= deadline) return false;
+        const FutexResult result = futexWait(word, expected, infinite ? nullptr : &deadline);
+        if (result == FutexResult::TimedOut) {
+            if (word->load(std::memory_order_acquire) != expected) return true;
+            return false;
+        }
+    }
+}
+
+extern "C" BOOL WINAPI SleepConditionVariableSRW(void* cv, volatile std::uintptr_t* lock, DWORD ms,
+                                                  DWORD flags) {
+    if (cv == nullptr || lock == nullptr) {
+        setError(kErrorInvalidParameter);
+        return kFalse;
+    }
+    auto* word = srwWord(cv);
+    const std::uint32_t sequence = word->load(std::memory_order_acquire);
+    const bool shared = (flags & 1u) != 0;
+    if (shared) {
+        releaseSrwShared(lock);
+    } else {
+        releaseSrwExclusive(lock);
+    }
+    const bool signaled = waitConditionWord(cv, sequence, ms);
+    if (shared) {
+        AcquireSRWLockShared(lock);
+    } else {
+        AcquireSRWLockExclusive(lock);
+    }
+    if (!signaled) {
+        setError(1460); // ERROR_TIMEOUT
+        return kFalse;
+    }
     return kTrue;
 }
-extern "C" void WINAPI WakeConditionVariable(void*) {}
-extern "C" void WINAPI WakeAllConditionVariable(void*) {}
+
+extern "C" BOOL WINAPI SleepConditionVariableCS(void* cv, void* cs, DWORD ms) {
+    if (cv == nullptr || cs == nullptr) {
+        setError(kErrorInvalidParameter);
+        return kFalse;
+    }
+    auto* word = srwWord(cv);
+    const std::uint32_t sequence = word->load(std::memory_order_acquire);
+    // Save and restore the critical section's recursion depth across the
+    // release/reacquire cycle. The side table is authoritative for scheduling.
+    CritSecState* raw = critState(cs, false);
+    const std::uint32_t savedDepth =
+        raw != nullptr ? raw->depth.load(std::memory_order_relaxed) : 1;
+    if (raw != nullptr && savedDepth > 1) {
+        raw->depth.store(1, std::memory_order_relaxed);
+    }
+    LeaveCriticalSection(cs);
+    const bool signaled = waitConditionWord(cv, sequence, ms);
+    EnterCriticalSection(cs);
+    if (raw != nullptr && savedDepth > 1) {
+        pthread_mutex_lock(&raw->guard);
+        raw->depth.store(savedDepth, std::memory_order_relaxed);
+        pthread_mutex_unlock(&raw->guard);
+    }
+    if (!signaled) {
+        setError(1460);
+        return kFalse;
+    }
+    return kTrue;
+}
 
 extern "C" DWORD WINAPI SleepEx(DWORD milliseconds, BOOL) {
     Sleep(milliseconds);
@@ -1403,7 +2152,7 @@ extern "C" DWORD WINAPI SleepEx(DWORD milliseconds, BOOL) {
 extern "C" HANDLE WINAPI CreateEventExA(const char*, DWORD flags, DWORD) {
     SyncObject* obj = makeSync(SyncObject::Kind::Event);
     obj->manualReset = (flags & 1u) != 0; // CREATE_EVENT_MANUAL_RESET
-    obj->signaled = (flags & 2u) != 0;    // CREATE_EVENT_INITIAL_SET
+    obj->word.store((flags & 2u) != 0 ? 1u : 0u, std::memory_order_release);
     return obj;
 }
 extern "C" HANDLE WINAPI CreateEventExW(const std::uint16_t*, DWORD flags, DWORD) {
@@ -1415,9 +2164,21 @@ extern "C" HANDLE WINAPI CreateSemaphoreExA(void*, std::int32_t initial, std::in
 }
 extern "C" void WINAPI DeleteCriticalSection(void* cs) {
     LINVX_CRIT_EVENT(cs, 8, 0, nullptr);
-    std::lock_guard lock(g_mu);
-    g_critSecs.erase(cs);
-    g_critEpoch.fetch_add(1, std::memory_order_release);
+    if (cs == nullptr) return;
+    if (CritSecState* state = critState(cs, false); state != nullptr) {
+        pthread_mutex_lock(&state->guard);
+        state->locked.store(0, std::memory_order_relaxed);
+        state->depth.store(0, std::memory_order_relaxed);
+        state->ownerTid.store(0, std::memory_order_relaxed);
+        pthread_cond_broadcast(&state->cond);
+        pthread_mutex_unlock(&state->guard);
+    }
+    auto* section = static_cast<WinCriticalSection*>(cs);
+    section->debug = nullptr;
+    section->lockCount = -1;
+    section->recursionCount = 0;
+    section->owningThread = nullptr;
+    section->lockSemaphore = nullptr;
 }
 namespace {
 std::uint32_t currentLinuxTid() {
@@ -1427,6 +2188,7 @@ std::uint32_t currentLinuxTid() {
     return static_cast<std::uint32_t>(::syscall(SYS_gettid));
 }
 } // namespace
+
 
 extern "C" void WINAPI EnterCriticalSection(void* cs) {
     CritSecState* raw = critState(cs, true);
@@ -1441,12 +2203,14 @@ extern "C" void WINAPI EnterCriticalSection(void* cs) {
             raw->locked.store(1, std::memory_order_relaxed);
             raw->ownerTid.store(tid, std::memory_order_relaxed);
             raw->depth.store(1, std::memory_order_relaxed);
+            syncCritSecFieldsLocked(cs, *raw);
             LINVX_CRIT_EVENT(cs, 2, 1, raw);
             break;
         }
         if (raw->ownerTid.load(std::memory_order_relaxed) == tid) {
             const std::uint32_t newDepth = raw->depth.load(std::memory_order_relaxed) + 1;
             raw->depth.store(newDepth, std::memory_order_relaxed);
+            syncCritSecFieldsLocked(cs, *raw);
             LINVX_CRIT_EVENT(cs, 2, newDepth, raw);
             break;
         }
@@ -1466,11 +2230,13 @@ extern "C" BOOL WINAPI TryEnterCriticalSection(void* cs) {
         raw->locked.store(1, std::memory_order_relaxed);
         raw->ownerTid.store(tid, std::memory_order_relaxed);
         raw->depth.store(1, std::memory_order_relaxed);
+        syncCritSecFieldsLocked(cs, *raw);
         LINVX_CRIT_EVENT(cs, 3, 1, raw);
         result = kTrue;
     } else if (raw->ownerTid.load(std::memory_order_relaxed) == tid) {
         const std::uint32_t newDepth = raw->depth.load(std::memory_order_relaxed) + 1;
         raw->depth.store(newDepth, std::memory_order_relaxed);
+        syncCritSecFieldsLocked(cs, *raw);
         LINVX_CRIT_EVENT(cs, 3, newDepth, raw);
         result = kTrue;
     } else {
@@ -1491,10 +2257,12 @@ extern "C" void WINAPI LeaveCriticalSection(void* cs) {
         // Windows only decrements the recursion count here, independent of
         // which thread called LeaveCriticalSection.
         raw->depth.store(previous - 1, std::memory_order_relaxed);
+        syncCritSecFieldsLocked(cs, *raw);
     } else if (previous == 1) {
         raw->depth.store(0, std::memory_order_relaxed);
         raw->ownerTid.store(0, std::memory_order_relaxed);
         raw->locked.store(0, std::memory_order_relaxed);
+        syncCritSecFieldsLocked(cs, *raw);
         pthread_cond_signal(&raw->cond);
     }
     LINVX_CRIT_EVENT(cs, 6, raw->depth.load(std::memory_order_relaxed), raw);
@@ -1883,7 +2651,7 @@ extern "C" std::size_t WINAPI VirtualQuery(const void* address, MemoryBasicInfor
 extern "C" HANDLE WINAPI CreateEventA(void*, BOOL manualReset, BOOL initialState, const char*) {
     SyncObject* obj = makeSync(SyncObject::Kind::Event);
     obj->manualReset = manualReset != 0;
-    obj->signaled = initialState != 0;
+    obj->word.store(initialState != 0 ? 1u : 0u, std::memory_order_release);
     return obj;
 }
 
@@ -1895,7 +2663,7 @@ extern "C" HANDLE WINAPI CreateEventW(void*, BOOL manualReset, BOOL initialState
 
 extern "C" HANDLE WINAPI CreateWaitableTimerA(void*, BOOL manualReset, const char*) {
     SyncObject* obj = makeSync(SyncObject::Kind::Timer);
-    obj->timerManualReset = manualReset != 0;
+    obj->timerManualReset.store(manualReset != 0, std::memory_order_relaxed);
     return obj;
 }
 
@@ -1905,41 +2673,58 @@ extern "C" HANDLE WINAPI CreateWaitableTimerW(void*, BOOL manualReset, const std
 
 extern "C" BOOL WINAPI SetWaitableTimer(HANDLE handle, const std::int64_t* dueTime,
                                         std::int32_t period, void*, void*, BOOL) {
-    auto* obj = static_cast<SyncObject*>(handle);
-    if (obj == nullptr || !isRegistered(g_syncHandles, handle) ||
-        obj->kind != SyncObject::Kind::Timer) {
+    SyncRef ref(retainSyncHandle(handle));
+    SyncObject* obj = ref.get();
+    if (obj == nullptr || obj->kind != SyncObject::Kind::Timer) {
         setError(kErrorInvalidHandle);
         return kFalse;
     }
-    PthreadMutexLock lock(&obj->mutex);
     if (dueTime == nullptr) {
-        obj->timerArmed = false;
-        obj->signaled = false;
-        pthread_cond_broadcast(&obj->cond);
+        obj->timerArmed.store(false, std::memory_order_release);
+        obj->word.store(0, std::memory_order_release);
+        futexWake(&obj->word, UINT_MAX);
         return kTrue;
     }
     std::uint64_t delayMs = 0;
     const std::int64_t due = *dueTime;
     if (due < 0) {
         const std::uint64_t interval =
-            static_cast<std::uint64_t>(-(due + 1)) + 1ULL; // 100ns units
+            static_cast<std::uint64_t>(-(due + 1)) + 1ULL; // relative 100ns units
         delayMs = (interval + 9'999ULL) / 10'000ULL;
+    } else if (due > 0) {
+        struct timespec ts {};
+        clock_gettime(CLOCK_REALTIME, &ts);
+        const std::uint64_t now100ns =
+            11'644'473'600ULL * 10'000'000ULL +
+            static_cast<std::uint64_t>(ts.tv_sec) * 10'000'000ULL +
+            static_cast<std::uint64_t>(ts.tv_nsec) / 100ULL;
+        const std::uint64_t target = static_cast<std::uint64_t>(due);
+        if (target > now100ns) {
+            delayMs = (target - now100ns + 9'999ULL) / 10'000ULL;
+        }
     }
-    obj->timerPeriodMs = period > 0 ? period : 0;
-    obj->timerDueMs = monotonicMs() + delayMs;
-    obj->timerArmed = true;
-    obj->signaled = delayMs == 0;
-    pthread_cond_broadcast(&obj->cond);
+    obj->timerPeriodMs.store(period > 0 ? period : 0, std::memory_order_release);
+    obj->word.store(0, std::memory_order_release);
+    if (delayMs == 0) {
+        obj->timerDueNs.store(monotonicNs(), std::memory_order_release);
+        obj->timerArmed.store(true, std::memory_order_release);
+        recordTimerSignal(obj);
+    } else {
+        obj->timerDueNs.store(
+            monotonicNs() + delayMs * 1'000'000ULL, std::memory_order_release);
+        obj->timerArmed.store(true, std::memory_order_release);
+        futexWake(&obj->word, UINT_MAX);
+    }
     return kTrue;
 }
 
 extern "C" HANDLE WINAPI CreateMutexA(void*, BOOL initialOwner, const char*) {
     SyncObject* obj = makeSync(SyncObject::Kind::Mutex);
-    obj->signaled = initialOwner == 0;
     if (initialOwner != 0) {
-        obj->hasOwner = true;
-        obj->owner = pthread_self();
-        obj->recursion = 1;
+        const std::uint32_t tid = currentWaitThreadId();
+        obj->word.store(tid, std::memory_order_release);
+        obj->recursion.store(1, std::memory_order_release);
+        recordOwnedMutex(obj);
     }
     return obj;
 }
@@ -1951,70 +2736,81 @@ extern "C" HANDLE WINAPI CreateSemaphoreA(void*, std::int32_t initialCount, std:
         return nullptr;
     }
     SyncObject* obj = makeSync(SyncObject::Kind::Semaphore);
-    obj->count = initialCount;
-    obj->maxCount = maximumCount;
-    obj->signaled = initialCount > 0;
+    obj->maxCount = static_cast<std::uint32_t>(maximumCount);
+    obj->word.store(static_cast<std::uint32_t>(initialCount), std::memory_order_release);
     return obj;
 }
 
 extern "C" BOOL WINAPI SetEvent(HANDLE handle) {
-    auto* obj = static_cast<SyncObject*>(handle);
-    if (obj == nullptr || !isRegistered(g_syncHandles, handle)) {
+    SyncRef ref(retainSyncHandle(handle));
+    SyncObject* obj = ref.get();
+    if (obj == nullptr || obj->kind != SyncObject::Kind::Event) {
         setError(kErrorInvalidHandle);
         return kFalse;
     }
-    PthreadMutexLock lock(&obj->mutex);
-    obj->signaled = true;
-    pthread_cond_broadcast(&obj->cond);
+    const std::uint32_t old = obj->word.exchange(1, std::memory_order_acq_rel);
+    if (old == 0) {
+        futexWake(&obj->word, obj->manualReset ? UINT_MAX : 1u);
+    }
     return kTrue;
 }
 
 extern "C" BOOL WINAPI ResetEvent(HANDLE handle) {
-    auto* obj = static_cast<SyncObject*>(handle);
-    if (obj == nullptr || !isRegistered(g_syncHandles, handle)) {
+    SyncRef ref(retainSyncHandle(handle));
+    SyncObject* obj = ref.get();
+    if (obj == nullptr || obj->kind != SyncObject::Kind::Event) {
         setError(kErrorInvalidHandle);
         return kFalse;
     }
-    PthreadMutexLock lock(&obj->mutex);
-    obj->signaled = false;
+    obj->word.store(0, std::memory_order_release);
     return kTrue;
 }
 
 extern "C" BOOL WINAPI ReleaseMutex(HANDLE handle) {
-    auto* obj = static_cast<SyncObject*>(handle);
-    if (obj == nullptr || !isRegistered(g_syncHandles, handle)) {
+    SyncRef ref(retainSyncHandle(handle));
+    SyncObject* obj = ref.get();
+    if (obj == nullptr || obj->kind != SyncObject::Kind::Mutex) {
         setError(kErrorInvalidHandle);
         return kFalse;
     }
-    PthreadMutexLock lock(&obj->mutex);
-    if (obj->hasOwner && pthread_equal(obj->owner, pthread_self())) {
-        if (--obj->recursion <= 0) {
-            obj->hasOwner = false;
-            obj->recursion = 0;
-            obj->signaled = true;
-        }
-        pthread_cond_broadcast(&obj->cond);
-        return kTrue;
+    const std::uint32_t tid = currentWaitThreadId();
+    if ((obj->word.load(std::memory_order_acquire) & kMutexOwnerMask) != tid) {
+        setError(288); // ERROR_NOT_OWNER
+        return kFalse;
     }
-    setError(288); // ERROR_NOT_OWNER
-    return kFalse;
+    releaseMutexTake(obj, tid);
+    return kTrue;
 }
 
 extern "C" BOOL WINAPI ReleaseSemaphore(HANDLE handle, std::int32_t releaseCount,
                                         std::int32_t* previousCount) {
-    auto* obj = static_cast<SyncObject*>(handle);
-    if (obj == nullptr || !isRegistered(g_syncHandles, handle) || releaseCount <= 0) {
+    SyncRef ref(retainSyncHandle(handle));
+    SyncObject* obj = ref.get();
+    if (obj == nullptr || obj->kind != SyncObject::Kind::Semaphore) {
+        setError(kErrorInvalidHandle);
+        return kFalse;
+    }
+    if (releaseCount <= 0) {
         setError(kErrorInvalidParameter);
         return kFalse;
     }
-    PthreadMutexLock lock(&obj->mutex);
-    if (previousCount != nullptr) {
-        *previousCount = obj->count;
+    std::uint32_t value = obj->word.load(std::memory_order_acquire);
+    for (;;) {
+        if (static_cast<std::uint64_t>(value) + static_cast<std::uint32_t>(releaseCount) >
+            obj->maxCount) {
+            setError(298); // ERROR_TOO_MANY_POSTS
+            return kFalse;
+        }
+        if (obj->word.compare_exchange_weak(value, value + static_cast<std::uint32_t>(releaseCount),
+                                            std::memory_order_acq_rel,
+                                            std::memory_order_acquire)) {
+            if (previousCount != nullptr) {
+                *previousCount = static_cast<std::int32_t>(value);
+            }
+            futexWake(&obj->word, static_cast<std::uint32_t>(releaseCount));
+            return kTrue;
+        }
     }
-    obj->count = std::min(obj->maxCount, obj->count + releaseCount);
-    obj->signaled = obj->count > 0;
-    pthread_cond_broadcast(&obj->cond);
-    return kTrue;
 }
 
 extern "C" DWORD WINAPI WaitForSingleObject(HANDLE, DWORD);
@@ -2095,85 +2891,94 @@ extern "C" BOOL WINAPI InitOnceComplete(void* once, DWORD flags, void* context) 
 
 extern "C" DWORD WINAPI WaitForSingleObject(HANDLE handle, DWORD timeoutMs) {
     if (handle == nullptr) {
-        setError(kErrorInvalidParameter);
+        setError(kErrorInvalidHandle);
         return 0xffffffffu; // WAIT_FAILED
     }
-    if (isRegistered(g_syncHandles, handle)) {
-        return waitSync(static_cast<SyncObject*>(handle), timeoutMs);
+    SyncObject* sync = retainSyncHandle(handle);
+    ThreadObject* thread = nullptr;
+    if (sync == nullptr) {
+        thread = retainThreadHandle(handle);
     }
-    if (isRegistered(g_threadHandles, handle)) {
-        auto* obj = static_cast<ThreadObject*>(handle);
-        const std::uint64_t deadline = timeoutMs == 0xffffffffu
-                                           ? 0
-                                           : GetTickCount() + timeoutMs;
-        for (;;) {
-            if (obj->finished) {
-                return 0;
-            }
-            if (timeoutMs == 0) {
-                return 258;
-            }
-            if (timeoutMs != 0xffffffffu && GetTickCount() >= deadline) {
-                return 258;
-            }
-            Sleep(1);
-        }
+    if (sync == nullptr && thread == nullptr) {
+        setError(kErrorInvalidHandle);
+        return 0xffffffffu;
     }
-    Sleep(timeoutMs == 0xffffffffu ? 1 : timeoutMs);
-    if (timeoutMs == 0xffffffffu) {
-        for (;;) {
-            Sleep(10); // unknown handle waited on forever: park the caller
-        }
+    WaitEntry entry{};
+    entry.sync = sync;
+    entry.thread = thread;
+    bool abandoned = false;
+    const DWORD result = waitForEntries(&entry, 1, false, timeoutMs, abandoned);
+    if (result == 0x80u) {
+        releaseSyncRef(sync);
+        releaseThreadRef(thread);
+        return 0x80u; // WAIT_ABANDONED
     }
-    return 258;
+    releaseSyncRef(sync);
+    releaseThreadRef(thread);
+    return result;
 }
 
 extern "C" DWORD WINAPI WaitForMultipleObjects(DWORD count, const void* handles, BOOL waitAll,
                                                 DWORD timeoutMs) {
-    const auto* array = static_cast<const HANDLE*>(handles);
-    const std::uint64_t deadline = timeoutMs == 0xffffffffu ? 0 : GetTickCount() + timeoutMs;
-    for (;;) {
-        if (!waitAll) {
-            for (DWORD i = 0; i < count; ++i) {
-                if (isRegistered(g_syncHandles, array[i])) {
-                    if (syncReady(static_cast<SyncObject*>(array[i]))) {
-                        // Consume/consume-semaphore semantics via a zero-timeout wait.
-                        waitSync(static_cast<SyncObject*>(array[i]), 0);
-                        return i;
-                    }
-                } else if (isRegistered(g_threadHandles, array[i]) &&
-                           static_cast<ThreadObject*>(array[i])->finished) {
-                    return i;
-                }
-            }
-        } else {
-            bool allReady = count > 0;
-            for (DWORD i = 0; i < count && allReady; ++i) {
-                if (isRegistered(g_syncHandles, array[i])) {
-                    allReady = syncReady(static_cast<SyncObject*>(array[i]));
-                } else if (isRegistered(g_threadHandles, array[i])) {
-                    allReady = static_cast<ThreadObject*>(array[i])->finished;
-                } else {
-                    allReady = false;
-                }
-            }
-            if (allReady) {
-                for (DWORD i = 0; i < count; ++i) {
-                    if (isRegistered(g_syncHandles, array[i])) {
-                        waitSync(static_cast<SyncObject*>(array[i]), 0);
-                    }
-                }
-                return 0;
-            }
-        }
-        if (timeoutMs == 0) {
-            return 258;
-        }
-        if (timeoutMs != 0xffffffffu && GetTickCount() >= deadline) {
-            return 258;
-        }
-        Sleep(1);
+    constexpr DWORD kWaitFailed = 0xffffffffu;
+    constexpr DWORD kWaitTimeout = 258;
+    if (handles == nullptr || count == 0 || count > 64) {
+        setError(kErrorInvalidParameter);
+        return kWaitFailed;
     }
+    const auto* array = static_cast<const HANDLE*>(handles);
+    WaitEntry entries[64]{};
+    SyncObject* syncRefs[64]{};
+    ThreadObject* threadRefs[64]{};
+    auto releaseAll = [&]() {
+        for (DWORD i = 0; i < count; ++i) {
+            releaseSyncRef(syncRefs[i]);
+            releaseThreadRef(threadRefs[i]);
+            syncRefs[i] = nullptr;
+            threadRefs[i] = nullptr;
+        }
+    };
+    for (DWORD i = 0; i < count; ++i) {
+        if (array[i] == nullptr) {
+            releaseAll();
+            setError(kErrorInvalidHandle);
+            return kWaitFailed;
+        }
+        syncRefs[i] = retainSyncHandle(array[i]);
+        if (syncRefs[i] == nullptr) {
+            threadRefs[i] = retainThreadHandle(array[i]);
+        }
+        if (syncRefs[i] == nullptr && threadRefs[i] == nullptr) {
+            releaseAll();
+            setError(kErrorInvalidHandle);
+            return kWaitFailed;
+        }
+        entries[i].sync = syncRefs[i];
+        entries[i].thread = threadRefs[i];
+    }
+    if (waitAll) {
+        for (DWORD i = 0; i < count; ++i) {
+            for (DWORD j = i + 1; j < count; ++j) {
+                const bool sameSync = syncRefs[i] != nullptr && syncRefs[i] == syncRefs[j];
+                const bool sameThread =
+                    threadRefs[i] != nullptr && threadRefs[i] == threadRefs[j];
+                if (sameSync || sameThread) {
+                    releaseAll();
+                    setError(kErrorInvalidParameter);
+                    return kWaitFailed;
+                }
+            }
+        }
+    }
+    bool abandoned = false;
+    DWORD result = waitForEntries(entries, count, waitAll != 0, timeoutMs, abandoned);
+    if (result < 64 && (waitAll || result < count)) {
+        if (abandoned) result += 0x80u;
+    } else if (result == 0x80u) {
+        // wait-all abandoned
+    }
+    releaseAll();
+    return result;
 }
 
 // --- threads --------------------------------------------------------------------
@@ -2194,6 +2999,7 @@ extern "C" HANDLE WINAPI CreateThread(void*, std::size_t stackSize, ThreadProc p
                      reinterpret_cast<void*>(proc), stackSize, creationFlags, param, w0, w1, w2, w3);
     }
     auto* object = new ThreadObject();
+    object->refs.store(3, std::memory_order_relaxed); // handle + running thread + tid map
     object->suspended.store((creationFlags & 0x00000004u) != 0); // CREATE_SUSPENDED
     auto* start = new ThreadStart{proc, param, object};
     // Dedicated guarded stack for the title thread (leaked for the process
@@ -2234,66 +3040,240 @@ extern "C" HANDLE WINAPI CreateThread(void*, std::size_t stackSize, ThreadProc p
                          reinterpret_cast<void*>(stack.limit), reinterpret_cast<void*>(stack.top));
         }
     }
-    g_threadHandles.insert(object);
+    {
+        std::lock_guard lock(g_threadLifecycleMu);
+        g_threadHandles.insert(object);
+        g_threadByTid[object->tid] = object;
+    }
+    if (object->affinityMask != 0) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        for (int cpu = 0; cpu < 32; ++cpu) {
+            if ((object->affinityMask & (1u << cpu)) != 0) CPU_SET(cpu, &set);
+        }
+        (void)::sched_setaffinity(static_cast<pid_t>(object->tid), sizeof(set), &set);
+    }
     return object;
 }
 
 extern "C" DWORD WINAPI ResumeThread(HANDLE handle) {
-    if (!isRegistered(g_threadHandles, handle)) {
+    ThreadObject* obj = retainThreadHandle(handle);
+    if (obj == nullptr) {
         setError(kErrorInvalidHandle);
         return 0xffffffffu;
     }
-    auto* obj = static_cast<ThreadObject*>(handle);
-    std::lock_guard lock(obj->mu);
-    const bool wasSuspended = obj->suspended.exchange(false);
-    obj->cv.notify_all();
-    return wasSuspended ? 1 : 0;
+    DWORD previous = 0;
+    {
+        std::lock_guard lock(obj->mu);
+        const bool wasSuspended = obj->suspended.exchange(false);
+        previous = wasSuspended ? 1 : 0;
+        obj->cv.notify_all();
+    }
+    releaseThreadRef(obj);
+    return previous;
 }
 extern "C" DWORD WINAPI SuspendThread(HANDLE handle) {
-    if (!isRegistered(g_threadHandles, handle)) {
+    ThreadObject* obj = retainThreadHandle(handle);
+    if (obj == nullptr) {
         setError(kErrorInvalidHandle);
         return 0xffffffffu;
     }
-    static_cast<ThreadObject*>(handle)->suspended.store(true);
+    obj->suspended.store(true);
+    releaseThreadRef(obj);
     return 0;
 }
 
 extern "C" BOOL WINAPI GetExitCodeThread(HANDLE handle, DWORD* exitCode) {
-    if (!isRegistered(g_threadHandles, handle) || exitCode == nullptr) {
+    if (exitCode == nullptr) {
         setError(kErrorInvalidParameter);
         return kFalse;
     }
-    auto* obj = static_cast<ThreadObject*>(handle);
-    *exitCode = obj->finished ? obj->exitCode : 259;
+    ThreadObject* obj = retainThreadHandle(handle);
+    if (obj == nullptr) {
+        setError(kErrorInvalidHandle);
+        return kFalse;
+    }
+    *exitCode = obj->finished.load(std::memory_order_acquire) ? obj->exitCode : 259;
+    releaseThreadRef(obj);
     return kTrue;
 }
 
 extern "C" BOOL WINAPI TerminateThread(HANDLE handle, DWORD exitCode) {
-    if (!isRegistered(g_threadHandles, handle)) {
-        setError(kErrorInvalidParameter);
+    ThreadObject* obj = retainThreadHandle(handle);
+    if (obj == nullptr) {
+        setError(kErrorInvalidHandle);
         return kFalse;
     }
-    auto* obj = static_cast<ThreadObject*>(handle);
-    pthread_cancel(obj->thread);
+    if (obj->thread != 0 && !pthread_equal(obj->thread, pthread_self())) {
+        pthread_cancel(obj->thread);
+    }
     obj->exitCode = exitCode;
-    obj->finished = true;
+    obj->finished.store(true, std::memory_order_release);
+    obj->finishedWord.store(1, std::memory_order_release);
+    futexWake(&obj->finishedWord, UINT_MAX);
+    releaseThreadRef(obj);
     return kTrue;
 }
 
-extern "C" HANDLE WINAPI OpenThread(DWORD, BOOL, DWORD) {
+ThreadObject* findOrCreateCurrentThreadObject() {
+    const DWORD tid = GetCurrentThreadId();
+    std::lock_guard lock(g_threadLifecycleMu);
+    if (auto it = g_threadByTid.find(tid); it != g_threadByTid.end() && it->second != nullptr) {
+        return it->second;
+    }
     auto* object = new ThreadObject();
+    object->refs.store(1, std::memory_order_relaxed); // registry entry
     object->thread = pthread_self();
-    object->finished = true;
-    object->exitCode = 0;
-    g_threadHandles.insert(object);
+    object->tid = tid;
+    object->tidReady = true;
+    g_threadByTid[tid] = object;
     return object;
 }
 
-extern "C" DWORD WINAPI GetThreadPriority(HANDLE) { return 0; } // THREAD_PRIORITY_NORMAL
-extern "C" BOOL WINAPI SetThreadPriority(HANDLE, int) { return kTrue; }
-extern "C" BOOL WINAPI SetThreadPriorityBoost(HANDLE, BOOL) { return kTrue; }
-extern "C" DWORD WINAPI SetThreadAffinityMask(HANDLE, std::uintptr_t) {
-    return static_cast<std::uintptr_t>(-1);
+extern "C" HANDLE WINAPI OpenThread(DWORD, BOOL, DWORD threadId) {
+    if (threadId == 0) {
+        setError(kErrorInvalidParameter);
+        return nullptr;
+    }
+    ThreadObject* found = nullptr;
+    if (threadId == GetCurrentThreadId()) {
+        found = findOrCreateCurrentThreadObject();
+    } else {
+        std::lock_guard lock(g_threadLifecycleMu);
+        if (auto it = g_threadByTid.find(threadId); it != g_threadByTid.end()) {
+            found = it->second;
+        }
+    }
+    if (found == nullptr) {
+        setError(kErrorInvalidParameter);
+        return nullptr;
+    }
+    std::lock_guard lock(g_threadLifecycleMu);
+    auto* proxy = new ThreadObject();
+    proxy->refs.store(1, std::memory_order_relaxed);
+    proxy->canonical = found;
+    proxy->thread = found->thread;
+    proxy->tid = found->tid;
+    proxy->priority.store(found->priority.load(std::memory_order_relaxed),
+                          std::memory_order_relaxed);
+    found->refs.fetch_add(1, std::memory_order_relaxed);
+    g_threadHandles.insert(proxy);
+    return proxy;
+}
+
+extern "C" DWORD WINAPI GetThreadPriority(HANDLE handle) {
+    if (handle == reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(-2))) {
+        const DWORD tid = GetCurrentThreadId();
+        std::lock_guard lock(g_threadLifecycleMu);
+        auto it = g_threadByTid.find(tid);
+        if (it != g_threadByTid.end() && it->second != nullptr) {
+            return static_cast<DWORD>(it->second->priority.load(std::memory_order_relaxed));
+        }
+        return 0;
+    }
+    ThreadObject* obj = retainThreadHandle(handle);
+    if (obj == nullptr) {
+        setError(kErrorInvalidHandle);
+        return 0x7fffffffu; // THREAD_PRIORITY_ERROR_RETURN
+    }
+    const DWORD priority = static_cast<DWORD>(obj->priority.load(std::memory_order_relaxed));
+    releaseThreadRef(obj);
+    return priority;
+}
+
+extern "C" BOOL WINAPI SetThreadPriority(HANDLE handle, int priority) {
+    if (priority < -15 || priority > 15) {
+        setError(kErrorInvalidParameter);
+        return kFalse;
+    }
+    ThreadObject* obj = nullptr;
+    if (handle == reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(-2))) {
+        obj = findOrCreateCurrentThreadObject();
+        obj->refs.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        obj = retainThreadHandle(handle);
+    }
+    if (obj == nullptr) {
+        setError(kErrorInvalidHandle);
+        return kFalse;
+    }
+    obj->priority.store(priority, std::memory_order_release);
+    // Follow PengVIn's approach: keep Windows priority semantics in the HLE
+    // layer and only bias the Linux scheduler for time-critical threads with
+    // a short fair slice, avoiding irreversible nice changes.
+    if (obj->tid != 0) {
+        setFairSliceForTid(static_cast<pid_t>(obj->tid),
+                           priority == 15 ? 500'000ULL : 0ULL);
+    }
+    releaseThreadRef(obj);
+    return kTrue;
+}
+extern "C" BOOL WINAPI SetThreadPriorityBoost(HANDLE handle, BOOL disable) {
+    if (handle == reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(-2))) {
+        return kTrue;
+    }
+    ThreadObject* obj = retainThreadHandle(handle);
+    if (obj == nullptr) {
+        setError(kErrorInvalidHandle);
+        return kFalse;
+    }
+    obj->boostDisabled.store(disable != 0, std::memory_order_release);
+    releaseThreadRef(obj);
+    return kTrue;
+}
+extern "C" BOOL WINAPI GetThreadPriorityBoost(HANDLE handle, BOOL* disable) {
+    if (disable == nullptr) {
+        setError(kErrorInvalidParameter);
+        return kFalse;
+    }
+    if (handle == reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(-2))) {
+        *disable = kFalse;
+        return kTrue;
+    }
+    ThreadObject* obj = retainThreadHandle(handle);
+    if (obj == nullptr) {
+        setError(kErrorInvalidHandle);
+        return kFalse;
+    }
+    *disable = obj->boostDisabled.load(std::memory_order_acquire) ? kTrue : kFalse;
+    releaseThreadRef(obj);
+    return kTrue;
+}
+extern "C" DWORD WINAPI SetThreadAffinityMask(HANDLE handle, std::uintptr_t mask) {
+    ThreadObject* obj = nullptr;
+    if (handle == reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(-2))) {
+        obj = findOrCreateCurrentThreadObject();
+        obj->refs.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        obj = retainThreadHandle(handle);
+    }
+    if (obj == nullptr) {
+        setError(kErrorInvalidHandle);
+        return 0;
+    }
+    const long cores = ::sysconf(_SC_NPROCESSORS_ONLN);
+    const std::uintptr_t systemMask =
+        cores >= 32 ? 0xffffffffu : (cores > 0 ? ((1u << cores) - 1u) : 1u);
+    if (mask == 0 || (mask & systemMask) == 0) {
+        setError(kErrorInvalidParameter);
+        releaseThreadRef(obj);
+        return 0;
+    }
+    const std::uintptr_t previous = obj->affinityMask != 0 ? obj->affinityMask : systemMask;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int cpu = 0; cpu < 32; ++cpu) {
+        if ((mask & (1u << cpu)) != 0) CPU_SET(cpu, &set);
+    }
+    if (obj->tid != 0 &&
+        ::sched_setaffinity(static_cast<pid_t>(obj->tid), sizeof(set), &set) != 0) {
+        setErrorFromErrno();
+        releaseThreadRef(obj);
+        return 0;
+    }
+    obj->affinityMask = mask & systemMask;
+    releaseThreadRef(obj);
+    return static_cast<DWORD>(previous);
 }
 
 extern HandleSet g_mappingHandles;
@@ -2319,9 +3299,12 @@ extern "C" BOOL WINAPI CloseHandle(HANDLE handle) {
         delete obj;
         return kTrue;
     }
-    if (g_syncHandles.erase(handle) > 0) {
-        destroySync(static_cast<SyncObject*>(handle));
-        return kTrue;
+    {
+        SyncObject* sync = nullptr;
+        if (g_syncHandles.remove(handle, sync)) {
+            releaseSyncRef(sync);
+            return kTrue;
+        }
     }
     if (g_mappingHandles.erase(handle) > 0) {
         return kTrue; // mapping object intentionally leaked in this milestone
@@ -2329,9 +3312,19 @@ extern "C" BOOL WINAPI CloseHandle(HANDLE handle) {
     if (g_findHandles.erase(handle) > 0) {
         return kTrue; // find state intentionally leaked in this milestone
     }
-    if (g_threadHandles.erase(handle) > 0) {
-        delete static_cast<ThreadObject*>(handle);
-        return kTrue;
+    {
+        std::lock_guard lock(g_threadLifecycleMu);
+        if (g_threadHandles.erase(handle) > 0) {
+            auto* obj = static_cast<ThreadObject*>(handle);
+            if (obj->canonical != nullptr) {
+                ThreadObject* canonical = obj->canonical;
+                delete obj;
+                releaseThreadRef(canonical);
+            } else {
+                releaseThreadRef(obj);
+            }
+            return kTrue;
+        }
     }
     {
         std::lock_guard lock(g_handleMu);
@@ -3748,11 +4741,8 @@ extern "C" void* WINAPI GetModuleHandleA(const char* name) {
         if (isKnownNativeModule(base)) {
             handle = moduleHandleFor(base);
         } else if (g_ctx.loader != nullptr) {
-            for (const auto& image : g_ctx.loader->images()) {
-                if (lower(image->path.filename().string()) == base) {
-                    handle = image->base;
-                    break;
-                }
+            if (LoadedImage* image = g_ctx.loader->findImageByName(base); image != nullptr) {
+                handle = image->base;
             }
         }
     }
@@ -3960,13 +4950,16 @@ extern "C" HANDLE WINAPI LoadLibraryA(const char* name) {
         setError(kErrorInvalidParameter);
         return nullptr;
     }
-    std::string base = basenameLower(name);
+    std::string display = basenameLower(name);
+    std::string base = display;
     if (base.find('.') == std::string::npos) {
         base += ".dll";
     }
-    // A sibling DLL next to the executable is loaded for real: mapped, imports
-    // bound, exports usable through GetProcAddress.
+    // Already-loaded sibling DLLs simply return their existing module handle.
     if (g_ctx.loader != nullptr) {
+        if (LoadedImage* existing = g_ctx.loader->findImageByName(base); existing != nullptr) {
+            return existing->base;
+        }
         std::error_code ec;
         const auto dir = g_ctx.exePath.parent_path();
         for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
@@ -4005,7 +4998,28 @@ extern "C" HANDLE WINAPI LoadLibraryExW(const std::uint16_t* name, HANDLE, DWORD
 }
 
 extern "C" BOOL WINAPI FreeLibrary(HANDLE) { return kTrue; }
-extern "C" BOOL WINAPI DisableThreadLibraryCalls(HANDLE) { return kTrue; }
+extern "C" BOOL WINAPI DisableThreadLibraryCalls(HANDLE module) {
+    if (module == nullptr) {
+        setError(kErrorInvalidParameter);
+        return kFalse;
+    }
+    if (g_ctx.loader != nullptr) {
+        if (g_ctx.loader->disableThreadLibraryCalls(module)) {
+            return kTrue;
+        }
+        if (g_ctx.loader->findImageByBase(module) != nullptr) {
+            // Modules with static TLS cannot disable thread callouts.
+            setError(kErrorModNotFound);
+            return kFalse;
+        }
+    }
+    // Pseudo system modules have no mapped LDR entry here; accept the call.
+    if (dllNameForModule(module).empty()) {
+        setError(kErrorModNotFound);
+        return kFalse;
+    }
+    return kTrue;
+}
 
 extern "C" void* WINAPI GetProcAddress(HANDLE module, const char* procName) {
     if (module == nullptr || procName == nullptr) {
@@ -4025,12 +5039,8 @@ extern "C" void* WINAPI GetProcAddress(HANDLE module, const char* procName) {
         wanted.name = procName;
     }
     if (g_ctx.loader != nullptr) {
-        for (const auto& image : g_ctx.loader->images()) {
-            if (image->base == module) {
-                if (const ExportFunction* found = image->findExport(wanted)) {
-                    return image->atRva(found->rva);
-                }
-            }
+        if (void* resolved = g_ctx.loader->resolveExport(module, wanted); resolved != nullptr) {
+            return resolved;
         }
     }
     if (!dll.empty()) {
@@ -4517,6 +5527,7 @@ std::optional<std::string> readIniValue(const std::string& fileName, const std::
 }
 
 } // namespace
+
 
 extern "C" DWORD WINAPI GetPrivateProfileIntA(const char* section, const char* key, int defaultValue,
                                               const char* fileName) {
@@ -5010,6 +6021,7 @@ const std::unordered_map<std::string, void*>& kernel32Table() {
         {"GetSystemTimeAsFileTime", fnPtr(&GetSystemTimeAsFileTime)},
         {"GetSystemTimes", fnPtr(&GetSystemTimes)},
         {"GetThreadPriority", fnPtr(&GetThreadPriority)},
+        {"GetThreadPriorityBoost", fnPtr(&GetThreadPriorityBoost)},
         {"GetTickCount", fnPtr(&GetTickCount)},
         {"GetTimeFormatA", fnPtr(&GetTimeFormatA)},
         {"GetTimeZoneInformation", fnPtr(&GetTimeZoneInformation)},
@@ -5034,11 +6046,13 @@ const std::unordered_map<std::string, void*>& kernel32Table() {
         {"InitOnceComplete", fnPtr(&InitOnceComplete)},
         {"InitializeCriticalSectionAndSpinCount", fnPtr(&InitializeCriticalSectionAndSpinCount)},
         {"InitializeCriticalSectionEx", fnPtr(&InitializeCriticalSectionEx)},
+        {"InitializeConditionVariable", fnPtr(&InitializeConditionVariable)},
         {"InitializeSRWLock", fnPtr(&InitializeSRWLock)},
         {"AcquireSRWLockExclusive", fnPtr(&AcquireSRWLockExclusive)},
         {"AcquireSRWLockShared", fnPtr(&AcquireSRWLockShared)},
         {"ReleaseSRWLockExclusive", fnPtr(&ReleaseSRWLockExclusive)},
         {"ReleaseSRWLockShared", fnPtr(&ReleaseSRWLockShared)},
+        {"SleepConditionVariableCS", fnPtr(&SleepConditionVariableCS)},
         {"SleepConditionVariableSRW", fnPtr(&SleepConditionVariableSRW)},
         {"WakeConditionVariable", fnPtr(&WakeConditionVariable)},
         {"WakeAllConditionVariable", fnPtr(&WakeAllConditionVariable)},
@@ -5127,6 +6141,8 @@ const std::unordered_map<std::string, void*>& kernel32Table() {
         {"TlsFree", fnPtr(&TlsFree)},
         {"TlsGetValue", fnPtr(&TlsGetValue)},
         {"TlsSetValue", fnPtr(&TlsSetValue)},
+        {"TryAcquireSRWLockExclusive", fnPtr(&TryAcquireSRWLockExclusive)},
+        {"TryAcquireSRWLockShared", fnPtr(&TryAcquireSRWLockShared)},
         {"TryEnterCriticalSection", fnPtr(&TryEnterCriticalSection)},
         {"UnhandledExceptionFilter", fnPtr(&UnhandledExceptionFilter)},
         {"UnmapViewOfFile", fnPtr(&UnmapViewOfFile)},
@@ -5505,6 +6521,9 @@ void* createSyntheticModuleImage(std::string_view moduleKey) {
 }
 
 } // namespace
+
+void runThreadFlsCleanup() { runThreadFlsCleanupImpl(); }
+void preferCurrentThreadLatency() { preferCurrentThreadLatencyImpl(); }
 
 void* moduleHandleFor(std::string_view name) {
     const std::string key = name.empty() ? std::string{} : basenameLower(name);
