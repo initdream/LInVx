@@ -2,8 +2,10 @@
 // Windows TEB, plus generated trampolines for native calls made by title
 // code. This file is compiled with -fno-stack-protector (see CMakeLists):
 // its entry points run while FS still points at a Windows TEB, so they must
-// not use the stack canary, thread-locals, or libc calls that touch FS-based
-// TLS. Only raw syscalls (int 0x80), plain memory and spinlocks are used.
+// not use the stack canary or libc calls that touch FS-based TLS. Host
+// thread-local storage lives in GS on i386 Linux and remains valid while FS
+// points at the Windows TEB. Raw syscalls, plain memory and spinlocks are used
+// on the cold paths.
 
 #include "linvx/win32.hpp"
 
@@ -53,6 +55,18 @@ static_assert(offsetof(HostFsEntry, frames) == kFramesOffset);
 constexpr std::size_t kMaxEntries = 256;
 HostFsEntry g_entries[kMaxEntries]{};
 volatile int g_entryLock = 0;
+
+// Per-thread cache for generated guest->native trampolines. This uses host
+// TLS (GS on i386 Linux), which stays valid while FS points at the Windows
+// TEB, and keeps the cache out of guest-visible TEB memory.
+thread_local HostFsEntry* g_hostFsEntry = nullptr;
+
+std::uint32_t hostFsEntryTlsOffset() {
+    std::uintptr_t threadPointer = 0;
+    __asm__ volatile("mov %%gs:0, %0" : "=r"(threadPointer));
+    return static_cast<std::uint32_t>(
+        reinterpret_cast<std::uintptr_t>(&g_hostFsEntry) - threadPointer);
+}
 
 inline std::uint32_t rawGettid() {
     std::uint32_t tid = 0;
@@ -128,7 +142,7 @@ HostFsEntry* findEntryLocked(std::uint32_t tid) {
 
 } // namespace
 
-extern "C" void* linvx_lookup_entry(std::uint32_t tid) {
+extern "C" __attribute__((used)) void* linvx_lookup_entry(std::uint32_t tid) {
     lockEntries();
     HostFsEntry* entry = findEntryLocked(tid);
     unlockEntries();
@@ -188,6 +202,7 @@ void registerThreadFs(void* winFsBase) {
     entry->hostSelector = currentSelector;
     entry->winBase = reinterpret_cast<std::uint32_t>(winFsBase);
     entry->winSelector = 0;
+    g_hostFsEntry = entry;
 }
 
 __attribute__((naked)) std::uint32_t callTitleEntry(void* /*entryPoint*/) {
@@ -363,7 +378,7 @@ void* makeTrampolineLocked(void* target) {
         for (int i = 0; i < 4; ++i) byte(static_cast<unsigned char>((v >> (8 * i)) & 0xff));
     };
     std::size_t epilogueImmPos = 0;
-    std::size_t callLookup1 = 0, callSwitchHost = 0, callLookup2 = 0, callSwitchWin = 0;
+    std::size_t callSwitchHost = 0, callSwitchWin = 0;
     const auto callRel = [&](std::uintptr_t destination) {
         const std::size_t relPos = pc + 1;
         byte(0xE8);
@@ -371,19 +386,18 @@ void* makeTrampolineLocked(void* target) {
         imm32(static_cast<std::uint32_t>(destination - from));
         return relPos;
     };
-    const std::uintptr_t lookupAddr = reinterpret_cast<std::uintptr_t>(&linvx_lookup_entry);
     const std::uintptr_t switchHostAddr = reinterpret_cast<std::uintptr_t>(&linvx_switch_to_host);
     const std::uintptr_t switchWinAddr = reinterpret_cast<std::uintptr_t>(&linvx_switch_to_win);
-    (void)lookupAddr;
+    const std::uint32_t tlsOffset = hostFsEntryTlsOffset();
 
     // Entry (FS = Windows TEB, stack = [ret][args...]). Saved registers and
     // the title return address go into frames[depth] (re-entrant).
     bytes({0x53, 0x50, 0x51, 0x52});              // push ebx,eax,ecx,edx
+    // Keep the per-transition gettid syscall: removing it triggered
+    // intermittent benchmark freezes even with a cached HostFsEntry.
     byte(0xB8); imm32(224);                        // mov $224,%eax (gettid)
     bytes({0xCD, 0x80});                           // int $0x80
-    byte(0x50);                                    // push %eax (tid)
-    callLookup1 = callRel(lookupAddr);             // call lookup_entry
-    bytes({0x83, 0xC4, 0x04});                     // add $4,%esp
+    bytes({0x65, 0xA1}); imm32(tlsOffset);         // mov eax, gs:[hostFsEntryTlsOffset]
     // eax = entry*; edx = &frames[depth]
     bytes({0x8B, 0x48, 0x24});                     // mov 36(%eax),%ecx (depth)
     bytes({0x89, 0xCA});                           // mov %ecx,%edx
@@ -416,11 +430,9 @@ void* makeTrampolineLocked(void* target) {
     const std::size_t epilogue = pc;
     // Epilogue (FS = host, entered via target's stdcall return; eax = result):
     byte(0x50);                                    // push %eax (result)
-    byte(0xB8); imm32(224);                        // mov $224,%eax
+    byte(0xB8); imm32(224);                        // mov $224,%eax (gettid)
     bytes({0xCD, 0x80});                           // int $0x80
-    byte(0x50);                                    // push %eax (tid)
-    callLookup2 = callRel(lookupAddr);             // call lookup_entry
-    bytes({0x83, 0xC4, 0x04});                     // add $4,%esp
+    bytes({0x65, 0xA1}); imm32(tlsOffset);         // mov eax, gs:[hostFsEntryTlsOffset]
     // eax = entry*; ebx = &frames[depth-1]
     bytes({0x8B, 0x48, 0x24});                     // mov 36(%eax),%ecx (depth)
     byte(0x49);                                    // dec %ecx
@@ -440,9 +452,7 @@ void* makeTrampolineLocked(void* target) {
     for (int i = 0; i < 4; ++i) {
         code[epilogueImmPos + i] = static_cast<unsigned char>((epilogueAddr >> (8 * i)) & 0xff);
     }
-    (void)callLookup1;
     (void)callSwitchHost;
-    (void)callLookup2;
     (void)callSwitchWin;
 
     __builtin___clear_cache(code, code + pc);
