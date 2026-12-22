@@ -75,6 +75,75 @@ Manual checks for a release:
 3. The built-in benchmark completes and writes a new result file.
 4. The loader reports no `missing import` / `unimplemented import called`, and the run exits without `linvx: fault`.
 
+For gameplay correctness checks, cap the frame rate at 60 FPS. Some title behavior is
+frame-rate sensitive and can be incorrect at uncapped frame rates; for example, in
+GTA IV 1.0.7.0 a hot dog vendor can appear buried after the first mission when running
+uncapped.
+
+A quick loader stress check is to stand on top of a police car and run away. If the
+game does not freeze, the loader is almost certainly working as intended.
+
+A passing built-in benchmark is also a loader correctness gate: if the benchmark
+completes and writes a new result file, the loader is working properly.
+
+### DXVK frame limiting and FPS display
+
+DXVK can cap the frame rate and display the current frame rate. For a one-run
+override:
+
+```sh
+DISPLAY=:0.0 DXVK_CONFIG='dxvk.maxFrameRate = 60' DXVK_HUD=fps \
+  ./build/linvx --execute /path/to/GTAIV.exe
+```
+
+The same settings can be placed in a DXVK configuration file, for example
+`dxvk.conf`:
+
+```ini
+dxvk.maxFrameRate = 60
+dxvk.hud = fps
+```
+
+```sh
+DISPLAY=:0.0 DXVK_CONFIG_FILE=/path/to/dxvk.conf \
+  ./build/linvx --execute /path/to/GTAIV.exe
+```
+
+Omit `dxvk.maxFrameRate` for uncapped runs. The FPS overlay can also be enabled
+without a config file with `DXVK_HUD=fps`.
+
+## Performance profiling
+
+Use `perf record` with user-space callchains for loader or title-performance
+investigations. If `perf_event_paranoid` rejects normal callgraphs, add
+`--user-callchains`.
+
+Capture a live gameplay session:
+
+```sh
+pkill -9 -x linvx 2>/dev/null || true
+DISPLAY=:0.0 DXVK_HUD=fps ./build/linvx --execute /path/to/GTAIV.exe \
+  >gtaiv-perf.log 2>&1 &
+game_pid=$!
+
+# Wait for the game to reach gameplay, then start profiling:
+perf record -e task-clock:u -F 49 --call-graph dwarf,8192 --user-callchains \
+  -p "$game_pid" -o perf-gameplay.data
+
+# Press Ctrl-C to stop profiling after playing, then quit the game.
+perf report -i perf-gameplay.data --stdio --no-children --sort symbol
+```
+
+Capture a benchmark run directly:
+
+```sh
+pkill -9 -x linvx 2>/dev/null || true
+DISPLAY=:0.0 perf record -e task-clock:u -F 99 --call-graph dwarf,8192 \
+  --user-callchains -o perf-benchmark.data -- \
+  ./build/linvx --execute /path/to/GTAIV.exe -benchmark
+perf report -i perf-benchmark.data --stdio --no-children --sort symbol
+```
+
 Benchmark results are written to:
 
 ```text
