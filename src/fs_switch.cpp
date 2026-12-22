@@ -195,7 +195,9 @@ void prepareHostThreadFs() {
     }
 }
 
-extern "C" __attribute__((regparm(1))) void linvx_switch_to_win(void* opaque) {
+// Cold path: allocate the per-thread Windows TEB selector. Kept out of the
+// hot helper so the common selector reload has no stack-realigning prologue.
+extern "C" __attribute__((used, noinline)) void linvx_switch_to_win_cold(void* opaque) {
     auto* entry = static_cast<HostFsEntry*>(opaque);
     if (entry == nullptr || entry->winBase == 0) {
         return;
@@ -206,6 +208,28 @@ extern "C" __attribute__((regparm(1))) void linvx_switch_to_win(void* opaque) {
     if (entry->winSelector != 0) {
         loadFsSelector(entry->winSelector);
     }
+}
+
+extern "C" __attribute__((naked)) void linvx_switch_to_win(void* /*opaque*/) {
+    // Entry: eax = HostFsEntry*. Fast path reloads the cached nonzero selector
+    // directly; only the first call per thread takes the cold path.
+    __asm__ volatile(
+        "test %%eax, %%eax\n\t"
+        "jz 1f\n\t"
+        "cmpl $0, 32(%%eax)\n\t"      // winBase
+        "je 1f\n\t"
+        "movzwl 30(%%eax), %%ecx\n\t" // winSelector
+        "test %%cx, %%cx\n\t"
+        "jz 2f\n\t"
+        "mov %%ecx, %%fs\n\t"
+        "1:\n\t"
+        "ret\n\t"
+        "2:\n\t"
+        "push %%eax\n\t"
+        "call linvx_switch_to_win_cold\n\t"
+        "add $4, %%esp\n\t"
+        "ret\n\t" ::
+            : "memory");
 }
 
 void registerThreadFs(void* winFsBase) {
