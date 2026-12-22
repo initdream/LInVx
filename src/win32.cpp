@@ -10,13 +10,16 @@
 #include <climits>
 #include <cstring>
 #include <ctime>
+#include <dlfcn.h>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <pthread.h>
+#include <sched.h>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -36,6 +39,65 @@
 #include <unistd.h>
 
 extern char** environ;
+
+namespace {
+
+using RealPthreadCreateFn = int (*)(pthread_t*, const pthread_attr_t*,
+                                    void* (*)(void*), void*);
+
+struct AffinityThreadStart {
+    void* (*entry)(void*) = nullptr;
+    void* arg = nullptr;
+};
+
+RealPthreadCreateFn realPthreadCreate() {
+    static const RealPthreadCreateFn fn =
+        reinterpret_cast<RealPthreadCreateFn>(::dlsym(RTLD_NEXT, "pthread_create"));
+    return fn;
+}
+
+// Windows creates a thread with the process affinity mask, not the creator's
+// per-thread affinity. Linux pthreads inherit the creator's mask, so reset new
+// threads before their start routine runs. This matters for titles such as
+// GTA IV that pin their entry thread to CPU 0 and then create worker threads.
+void resetThreadToProcessAffinity() {
+    cpu_set_t processMask;
+    CPU_ZERO(&processMask);
+    if (::sched_getaffinity(::getpid(), sizeof(processMask), &processMask) == 0) {
+        (void)::sched_setaffinity(0, sizeof(processMask), &processMask);
+    }
+}
+
+void* affinityThreadEntry(void* opaque) {
+    auto* start = static_cast<AffinityThreadStart*>(opaque);
+    void* (*entry)(void*) = start->entry;
+    void* arg = start->arg;
+    delete start;
+    resetThreadToProcessAffinity();
+    return entry(arg);
+}
+
+} // namespace
+
+extern "C" int pthread_create(pthread_t* thread, const pthread_attr_t* attr,
+                              void* (*startRoutine)(void*), void* arg) {
+    const RealPthreadCreateFn real = realPthreadCreate();
+    if (real == nullptr) {
+        return ENOSYS;
+    }
+    if (thread == nullptr || startRoutine == nullptr) {
+        return real(thread, attr, startRoutine, arg);
+    }
+    auto* start = new (std::nothrow) AffinityThreadStart{startRoutine, arg};
+    if (start == nullptr) {
+        return EAGAIN;
+    }
+    const int rc = real(thread, attr, affinityThreadEntry, start);
+    if (rc != 0) {
+        delete start;
+    }
+    return rc;
+}
 
 namespace linvx::win32 {
 namespace {

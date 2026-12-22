@@ -75,6 +75,10 @@ target_link_libraries(pe32dump PRIVATE linvx_pe32)
 
 add_executable(linvx src/run_main.cpp)
 target_link_libraries(linvx PRIVATE linvx_pe32)
+# Export pthread_create so host libraries loaded by the title (DXVK/SDL) also
+# reset new threads to the process affinity instead of inheriting a title
+# thread's restricted affinity mask.
+target_link_options(linvx PRIVATE -Wl,--export-dynamic)
 
 add_executable(win32-smoke tests/smoke.cpp)
 target_link_libraries(win32-smoke PRIVATE linvx_pe32)
