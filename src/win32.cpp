@@ -73,6 +73,7 @@ void* affinityThreadEntry(void* opaque) {
     void* (*entry)(void*) = start->entry;
     void* arg = start->arg;
     delete start;
+    linvx::win32::prepareHostThreadFs();
     resetThreadToProcessAffinity();
     return entry(arg);
 }

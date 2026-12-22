@@ -78,6 +78,19 @@ inline void loadFsSelector(std::uint16_t selector) {
     __asm__ volatile("mov %0, %%fs" ::"r"(selector) : "memory");
 }
 
+// Native i386 Linux uses GS for TLS; FS is only used for the Windows TEB.
+// Loading a null FS selector costs several times more than reloading a
+// nonzero flat data selector, so keep a valid flat selector in FS while
+// native code runs and switch between it and the thread's TEB selector.
+std::uint16_t flatHostSelector() {
+    std::uint16_t selector = 0;
+    __asm__ volatile("mov %%ds, %0" : "=r"(selector));
+    if (selector == 0) {
+        __asm__ volatile("mov %%ss, %0" : "=r"(selector));
+    }
+    return selector;
+}
+
 struct UserDesc {
     std::uint32_t entryNumber = 0;
     std::uint32_t baseAddr = 0;
@@ -166,9 +179,19 @@ extern "C" std::uint32_t linvx_title_return_address() {
 extern "C" __attribute__((regparm(1))) void linvx_switch_to_host(void* opaque) {
     auto* entry = static_cast<HostFsEntry*>(opaque);
     if (entry != nullptr) {
-        // Restore the host FS even when it was 0 (the normal state for a
-        // fresh Linux i386 thread, where glibc TLS lives in GS).
         loadFsSelector(entry->hostSelector);
+    }
+}
+
+void prepareHostThreadFs() {
+    const std::uint16_t selector = flatHostSelector();
+    if (selector == 0) {
+        return;
+    }
+    std::uint16_t current = 0;
+    __asm__ volatile("mov %%fs, %0" : "=r"(current));
+    if (current != selector) {
+        loadFsSelector(selector);
     }
 }
 
@@ -186,6 +209,7 @@ extern "C" __attribute__((regparm(1))) void linvx_switch_to_win(void* opaque) {
 }
 
 void registerThreadFs(void* winFsBase) {
+    prepareHostThreadFs();
     const std::uint32_t tid = rawGettid();
     auto* entry = static_cast<HostFsEntry*>(linvx_lookup_entry(tid));
     if (entry == nullptr) {
@@ -193,12 +217,7 @@ void registerThreadFs(void* winFsBase) {
     }
     std::uint16_t currentSelector = 0;
     __asm__ volatile("mov %%fs, %0" : "=r"(currentSelector));
-    UserDesc desc{};
-    desc.entryNumber = (static_cast<std::uint32_t>(currentSelector) >> 3) & 0x1fffu;
-    if (desc.entryNumber != 0) {
-        (void)rawSyscall1(244, &desc); // __NR_get_thread_area
-    }
-    entry->hostBase = desc.baseAddr;
+    entry->hostBase = 0;
     entry->hostSelector = currentSelector;
     entry->winBase = reinterpret_cast<std::uint32_t>(winFsBase);
     entry->winSelector = 0;

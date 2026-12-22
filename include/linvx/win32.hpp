@@ -432,6 +432,7 @@ bool hostControllerSetRumble(std::uint32_t slot, std::uint16_t low, std::uint16_
 
 // FS switching (fs_switch.cpp): title code runs with FS = its Windows TEB;
 // generated trampolines switch back to the host FS around native calls.
+void prepareHostThreadFs();
 void registerThreadFs(void* winFsBase);
 void* makeNativeTrampoline(void* target);
 std::uint32_t callTitleEntry(void* entryPoint);
