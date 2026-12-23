@@ -47,7 +47,6 @@ LInVx is a native 32-bit Windows PE loader for Linux. It maps 32-bit (PE32 / i38
 | `linvx <file.exe>` | Loads the PE32 image and sibling DLLs, applies relocations, binds imports, and prints a report; does not execute |
 | `linvx --execute <file.exe>` | Runs the entry point on a dedicated thread with a Windows TEB; native Win32 calls switch between the title and host contexts |
 | `--windowed` | Uses a normal resizable window instead of borderless desktop fullscreen |
-| `--timeout SECONDS` | Optional wall-clock timeout for execution (default: no timeout) |
 | `--dxvk-backend upstream\|sarek` | Selects the DXVK-native backend (default: `upstream`) |
 | `--help` | Shows usage information |
 | `pe32dump <file.exe>` | Dumps PE headers, sections, data directories, imports, exports, and TLS information |

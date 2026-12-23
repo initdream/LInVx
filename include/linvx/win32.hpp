@@ -25,6 +25,9 @@ struct Context {
     bool useSdlWindows = false; // CreateWindowEx makes a real SDL window (HWND)
     bool windowed = false; // --windowed: normal SDL window instead of borderless desktop fullscreen
     bool updateOverlay = false; // serve read-only files from <exe dir>/update over the game tree
+    // TODO: Re-enable --launch support (fake Launch<exe>.exe parent process)
+    // once the launcher-compatibility path is revisited.
+    // bool fakeLauncher = false; // --launch: report a Launch<exe>.exe parent process
     DxvkBackend dxvkBackend = DxvkBackend::Upstream;
 };
 

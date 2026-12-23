@@ -736,8 +736,9 @@ int main(int argc, char* argv[]) {
     bool execute = false;
     bool windowed = false;
     bool asiEnabled = false;
+    // TODO: Re-enable --launch support once the launcher-compatibility path is revisited.
+    // bool fakeLauncher = false;
     std::vector<std::filesystem::path> asiDirs;
-    int timeoutSeconds = 0; // 0 = no timeout unless --timeout is given
     std::string dxvkBackendName;
     if (const char* envBackend = std::getenv("LINVX_DXVK_BACKEND")) {
         if (envBackend[0] != '\0') {
@@ -748,7 +749,7 @@ int main(int argc, char* argv[]) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--help") {
-            std::cout << "usage: linvx [--execute] [--windowed] [--timeout SECONDS] [--asi] [--asi-dir DIR] [--dxvk-backend upstream|sarek] <file.exe>\n"
+            std::cout << "usage: linvx [--execute] [--windowed] [--asi] [--asi-dir DIR] [--dxvk-backend upstream|sarek] <file.exe>\n"
                          "Load a 32-bit PE executable (and sibling DLLs next to it),\n"
                          "apply relocations and bind imports. With --execute, run the\n"
                          "entry point on a dedicated thread with FS set to its TEB;\n"
@@ -770,15 +771,16 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--asi-dir" && i + 1 < argc) {
             asiEnabled = true;
             asiDirs.emplace_back(std::filesystem::absolute(argv[++i]));
+        // TODO: Re-enable --launch support once the launcher-compatibility path is revisited.
+        // } else if (arg == "--launch") {
+        //     fakeLauncher = true;
         } else if (arg == "--dxvk-backend" && i + 1 < argc) {
             dxvkBackendName = argv[++i];
         } else if (arg == "--dxvk-backend") {
             std::cerr << "linvx: --dxvk-backend requires upstream or sarek\n";
             return 2;
-        } else if (arg == "--timeout" && i + 1 < argc) {
-            timeoutSeconds = std::atoi(argv[++i]);
         } else if (exeArg.empty() && arg.rfind("--", 0) == 0) {
-            std::cerr << "usage: linvx [--execute] [--windowed] [--timeout SECONDS] [--asi] [--asi-dir DIR] [--dxvk-backend upstream|sarek] <file.exe>\n";
+            std::cerr << "usage: linvx [--execute] [--windowed] [--asi] [--asi-dir DIR] [--dxvk-backend upstream|sarek] <file.exe>\n";
             return 2;
         } else if (exeArg.empty()) {
             exeArg = arg;
@@ -788,7 +790,7 @@ int main(int argc, char* argv[]) {
         }
     }
     if (exeArg.empty()) {
-        std::cerr << "usage: linvx [--execute] [--timeout SECONDS] <file.exe>\n";
+        std::cerr << "usage: linvx [--execute] <file.exe>\n";
         return 2;
     }
     linvx::win32::DxvkBackend dxvkBackend = linvx::win32::DxvkBackend::Upstream;
@@ -825,6 +827,8 @@ int main(int argc, char* argv[]) {
         .useSdlWindows = execute,
         .windowed = windowed,
         .updateOverlay = asiEnabled,
+        // TODO: Re-enable --launch support once the launcher-compatibility path is revisited.
+        // .fakeLauncher = fakeLauncher,
         .dxvkBackend = dxvkBackend,
     });
     std::error_code ec;
@@ -861,13 +865,8 @@ int main(int argc, char* argv[]) {
 
     void* entry = mainImage.value()->base + mainImage.value()->info.entryPointRva;
     std::cout << "linvx: executing entry " << hex32(reinterpret_cast<std::uint32_t>(
-                  reinterpret_cast<std::uintptr_t>(entry)));
-    if (timeoutSeconds > 0) {
-        std::cout << " (timeout " << timeoutSeconds << "s)";
-    } else {
-        std::cout << " (no timeout)";
-    }
-    std::cout << "\n";
+                  reinterpret_cast<std::uintptr_t>(entry)))
+              << "\n";
     std::cout.flush();
 
     struct RunnerContext {
@@ -924,14 +923,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    const auto start = std::chrono::steady_clock::now();
     while (!finished.load()) {
-        if (timeoutSeconds > 0 &&
-            std::chrono::steady_clock::now() > start + std::chrono::seconds(timeoutSeconds)) {
-            std::fprintf(stderr, "linvx: timed out after %ds; exiting\n", timeoutSeconds);
-            std::fflush(stderr);
-            ::_Exit(124);
-        }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     ::pthread_join(runnerThread, nullptr);

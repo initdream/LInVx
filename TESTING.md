@@ -55,7 +55,6 @@ Useful LInVx options (these go **before** the executable path):
 |---|---|
 | `--execute` | Run the title's entry point |
 | `--windowed` | Use a normal resizable LInVx window instead of borderless desktop fullscreen |
-| `--timeout SECONDS` | Optional execution timeout |
 | `--asi` | Optionally load `*.asi` plugins from the executable directory, `scripts/`, `plugins/`, and `update/`, and serve read-only files from `<exe dir>/update` over the game tree |
 | `--asi-dir DIR` | Additionally scan `DIR` for `*.asi` plugins (implies `--asi`) |
 | `--help` | Show LInVx usage |
