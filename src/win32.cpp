@@ -624,6 +624,46 @@ DWORD copyToBuffer(char* buffer, DWORD bufferSize, const std::string& text, bool
     return needed;
 }
 
+// Windows path queries (GetCurrentDirectory, GetFullPathName, ...) return the
+// copied length *excluding* the terminating NUL. When the buffer is too small
+// they truncate and return the required size including the NUL, except module
+// filename queries, which return the buffer size itself.
+DWORD finishPathCopy(char* buffer, DWORD bufferSize, std::string_view text,
+                     bool moduleFileNameSemantics = false) {
+    const DWORD needed = static_cast<DWORD>(text.size()) + 1;
+    if (buffer == nullptr || bufferSize == 0) {
+        return needed;
+    }
+    if (bufferSize < needed) {
+        const std::size_t n = bufferSize - 1;
+        std::memcpy(buffer, text.data(), n);
+        buffer[n] = '\0';
+        setError(kErrorInsufficientBuffer);
+        return moduleFileNameSemantics ? bufferSize : needed;
+    }
+    std::memcpy(buffer, text.data(), text.size());
+    buffer[text.size()] = '\0';
+    return static_cast<DWORD>(text.size());
+}
+
+DWORD finishPathCopy(std::uint16_t* buffer, DWORD bufferChars, const std::u16string& text,
+                     bool moduleFileNameSemantics = false) {
+    const DWORD needed = static_cast<DWORD>(text.size()) + 1;
+    if (buffer == nullptr || bufferChars == 0) {
+        return needed;
+    }
+    if (bufferChars < needed) {
+        const std::size_t n = bufferChars - 1;
+        std::memcpy(buffer, text.data(), n * sizeof(char16_t));
+        buffer[n] = 0;
+        setError(kErrorInsufficientBuffer);
+        return moduleFileNameSemantics ? bufferChars : needed;
+    }
+    std::memcpy(buffer, text.data(), text.size() * sizeof(char16_t));
+    buffer[text.size()] = 0;
+    return static_cast<DWORD>(text.size());
+}
+
 DWORD copyToWideBuffer(std::uint16_t* buffer, DWORD bufferChars, const std::u16string& text,
                        bool includeNull = true) {
     const DWORD needed = static_cast<DWORD>(text.size()) + (includeNull ? 1 : 0);
@@ -2792,6 +2832,11 @@ extern "C" HANDLE WINAPI CreateMutexA(void*, BOOL initialOwner, const char*) {
     return obj;
 }
 
+extern "C" HANDLE WINAPI CreateMutexW(void*, BOOL initialOwner, const std::uint16_t* name) {
+    return CreateMutexA(nullptr, initialOwner,
+                        name == nullptr ? nullptr : toUtf8Ptr(name).c_str());
+}
+
 extern "C" HANDLE WINAPI CreateSemaphoreA(void*, std::int32_t initialCount, std::int32_t maximumCount,
                                           const char*) {
     if (maximumCount <= 0 || initialCount < 0 || initialCount > maximumCount) {
@@ -3448,21 +3493,47 @@ extern "C" BOOL WINAPI GetProcessAffinityMask(HANDLE, std::uintptr_t* processMas
     return kTrue;
 }
 
+#if 0 // TODO: Re-enable --launch support once the launcher-compatibility path is revisited.
+std::string fakeLauncherName() {
+    if (!g_ctx.fakeLauncher || g_ctx.exePath.empty()) {
+        return "LaunchGTAIV.exe";
+    }
+    std::string stem = g_ctx.exePath.stem().string();
+    return "Launch" + stem + ".exe";
+}
+#endif
+
+struct FakeProcessEntry {
+    DWORD pid = 0;
+    DWORD parent = 0;
+    std::string name;
+};
+
+std::vector<FakeProcessEntry> fakeProcessEntries() {
+    std::vector<FakeProcessEntry> entries;
+#if 0 // TODO: Re-enable --launch dynamic fake launcher process entries.
+    if (g_ctx.fakeLauncher) {
+        const std::string exeName =
+            g_ctx.exePath.empty() ? std::string("GTAIV.exe") : g_ctx.exePath.filename().string();
+        entries.push_back(
+            {static_cast<DWORD>(::getpid()), kFakeLaunchPid, exeName});
+        entries.push_back({kFakeLaunchPid, 0, fakeLauncherName()});
+    } else
+#endif
+    {
+        entries.push_back({static_cast<DWORD>(::getpid()), kFakeLaunchPid, "GTAIV.exe"});
+        entries.push_back({kFakeLaunchPid, kFakeRgscPid, "LaunchGTAIV.exe"});
+        entries.push_back({kFakeRgscPid, 0, "RGSC.exe"});
+    }
+    return entries;
+}
+
 bool fillProcessEntry(void* raw, std::size_t index) {
     if (raw == nullptr) {
         return false;
     }
-    struct Entry {
-        DWORD pid = 0;
-        DWORD parent = 0;
-        const char* name = "";
-    };
-    static constexpr Entry kEntries[3] = {
-        {0, kFakeLaunchPid, "GTAIV.exe"},
-        {kFakeLaunchPid, kFakeRgscPid, "LaunchGTAIV.exe"},
-        {kFakeRgscPid, 0, "RGSC.exe"},
-    };
-    if (index >= 3) {
+    const std::vector<FakeProcessEntry> entries = fakeProcessEntries();
+    if (index >= entries.size()) {
         return false;
     }
     auto* bytes = static_cast<unsigned char*>(raw);
@@ -3472,11 +3543,10 @@ bool fillProcessEntry(void* raw, std::size_t index) {
     }
     std::memset(bytes + 4, 0, size - 4);
     *reinterpret_cast<DWORD*>(bytes + 0) = size;
-    const Entry& e = kEntries[index == 0 ? 0 : index];
-    // Entry 0 uses the real current process id.
-    *reinterpret_cast<DWORD*>(bytes + 8) = index == 0 ? static_cast<DWORD>(::getpid()) : e.pid;
+    const FakeProcessEntry& e = entries[index];
+    *reinterpret_cast<DWORD*>(bytes + 8) = e.pid;
     *reinterpret_cast<DWORD*>(bytes + 24) = e.parent;
-    std::strncpy(reinterpret_cast<char*>(bytes + 36), e.name, 259);
+    std::strncpy(reinterpret_cast<char*>(bytes + 36), e.name.c_str(), 259);
     return true;
 }
 
@@ -3577,6 +3647,23 @@ extern "C" HANDLE WINAPI CreateFileA(const char* name, DWORD desiredAccess, DWOR
     if (!wantsWrite && (creationDisposition == 3 || creationDisposition == 4)) {
         path = resolveOverlayPath(path);
     }
+#if 0 // TODO: Re-enable --launch support once the launcher-compatibility path is revisited.
+    if (g_ctx.fakeLauncher && wantsWrite && !g_ctx.exePath.empty()) {
+        std::error_code launcherEc;
+        std::error_code pathEc;
+        const auto launcherPath = std::filesystem::weakly_canonical(
+            g_ctx.exePath.parent_path() / fakeLauncherName(), launcherEc);
+        const auto requestedPath = std::filesystem::weakly_canonical(path, pathEc);
+        if (!launcherEc && !pathEc && launcherPath == requestedPath) {
+            if (traceApiEnabled()) {
+                std::fprintf(stderr,
+                             "linvx: CreateFileA(%s) denied: fake launcher is running\n", name);
+            }
+            setError(32); // ERROR_SHARING_VIOLATION
+            return invalidHandle();
+        }
+    }
+#endif
     const int fd = ::open(path.c_str(), flags, 0666);
     if (traceApiEnabled()) {
         std::fprintf(stderr, "linvx: CreateFileA(%s -> %s, acc=0x%x disp=%u) fd=%d\n",
@@ -4116,7 +4203,7 @@ extern "C" DWORD WINAPI GetFullPathNameA(const char* name, DWORD bufferSize, cha
     if (filePart != nullptr) {
         *filePart = buffer + (text.size() - p.filename().string().size());
     }
-    return copyToBuffer(buffer, bufferSize, text);
+    return finishPathCopy(buffer, bufferSize, text);
 }
 
 extern "C" DWORD WINAPI GetFullPathNameW(const std::uint16_t* name, DWORD bufferChars,
@@ -4129,7 +4216,7 @@ extern "C" DWORD WINAPI GetFullPathNameW(const std::uint16_t* name, DWORD buffer
     if (filePart != nullptr && buffer != nullptr) {
         *filePart = buffer + (wide.size() - p.filename().u16string().size());
     }
-    return copyToWideBuffer(buffer, bufferChars, wide);
+    return finishPathCopy(buffer, bufferChars, wide);
 }
 
 extern "C" DWORD WINAPI GetTempPathA(DWORD bufferSize, char* buffer) {
@@ -4137,21 +4224,17 @@ extern "C" DWORD WINAPI GetTempPathA(DWORD bufferSize, char* buffer) {
     std::string path = tmp != nullptr && tmp[0] != '\0' ? tmp : "/tmp";
     path = toWinSlashes(path);
     if (path.empty() || path.back() != '\\') path.push_back('\\');
-    if (buffer == nullptr || bufferSize == 0) return static_cast<DWORD>(path.size() + 1);
-    const std::size_t copied = std::min<std::size_t>(path.size(), bufferSize - 1);
-    std::memcpy(buffer, path.data(), copied);
-    buffer[copied] = '\0';
-    return static_cast<DWORD>(copied);
+    return finishPathCopy(buffer, bufferSize, path);
 }
 extern "C" DWORD WINAPI GetCurrentDirectoryA(DWORD bufferSize, char* buffer) {
     std::error_code ec;
     const std::string text = toWinSlashes(std::filesystem::current_path(ec).string());
-    return copyToBuffer(buffer, bufferSize, text);
+    return finishPathCopy(buffer, bufferSize, text);
 }
 extern "C" DWORD WINAPI GetCurrentDirectoryW(DWORD bufferSize, std::uint16_t* buffer) {
     std::error_code ec;
     const std::string text = toWinSlashes(std::filesystem::current_path(ec).string());
-    return copyToWideBuffer(buffer, bufferSize, utf8ToWide(text));
+    return finishPathCopy(buffer, bufferSize, utf8ToWide(text));
 }
 extern "C" BOOL WINAPI SetCurrentDirectoryA(const char* path) {
     if (path == nullptr) {
@@ -4844,25 +4927,25 @@ std::string modulePathFor(void* handle) {
 extern "C" DWORD WINAPI GetModuleFileNameA(HANDLE handle, char* buffer, DWORD size) {
     const std::string path = modulePathFor(handle);
     if (traceApiEnabled()) {
-        std::fprintf(stderr, "linvx: GetModuleFileNameA(%p) -> %zu [%s]\n", handle, path.size() + 1, path.c_str());
+        std::fprintf(stderr, "linvx: GetModuleFileNameA(%p) -> %zu [%s]\n", handle, path.size(), path.c_str());
     }
     if (path.empty()) {
         setError(kErrorModNotFound);
         return 0;
     }
-    return copyToBuffer(buffer, size, path, false);
+    return finishPathCopy(buffer, size, path, true);
 }
 
 extern "C" DWORD WINAPI GetModuleFileNameW(HANDLE handle, std::uint16_t* buffer, DWORD chars) {
     const std::string path = modulePathFor(handle);
     if (traceApiEnabled()) {
-        std::fprintf(stderr, "linvx: GetModuleFileNameW(%p) -> %zu [%s]\n", handle, path.size() + 1, path.c_str());
+        std::fprintf(stderr, "linvx: GetModuleFileNameW(%p) -> %zu [%s]\n", handle, path.size(), path.c_str());
     }
     if (path.empty()) {
         setError(kErrorModNotFound);
         return 0;
     }
-    return copyToWideBuffer(buffer, chars, utf8ToWide(path), false);
+    return finishPathCopy(buffer, chars, utf8ToWide(path), true);
 }
 
 // PSAPI functions that moved into kernel32 on Vista+.
@@ -4932,6 +5015,12 @@ bool isCurrentProcessHandle(HANDLE process) {
 std::string fakeProcessModulePath(HANDLE process) {
     const auto value = reinterpret_cast<std::uintptr_t>(process);
     if (value == 0x51000001u) {
+#if 0 // TODO: Re-enable --launch support once the launcher-compatibility path is revisited.
+        if (g_ctx.fakeLauncher && !g_ctx.exePath.empty()) {
+            return toWinSlashes(
+                (g_ctx.exePath.parent_path() / fakeLauncherName()).string());
+        }
+#endif
         return "C:\\Program Files\\Rockstar Games\\Grand Theft Auto IV\\LaunchGTAIV.exe";
     }
     if (value == 0x51000002u) {
@@ -4984,7 +5073,7 @@ extern "C" DWORD WINAPI K32GetModuleFileNameExA(HANDLE process, void* module, ch
         setError(kErrorModNotFound);
         return 0;
     }
-    return copyToBuffer(buffer, size, path);
+    return finishPathCopy(buffer, size, path, true);
 }
 
 extern "C" DWORD WINAPI K32GetModuleFileNameExW(HANDLE process, void* module,
@@ -5002,8 +5091,165 @@ extern "C" DWORD WINAPI K32GetModuleFileNameExW(HANDLE process, void* module,
         setError(kErrorModNotFound);
         return 0;
     }
-    return copyToWideBuffer(buffer, chars, utf8ToWide(path));
+    return finishPathCopy(buffer, chars, utf8ToWide(path), true);
 }
+
+#if 0 // TODO: Re-enable --launch support once the launcher-compatibility path is revisited.
+struct ProcessBasicInformation32 {
+    std::uint32_t exitStatus = 0;
+    void* pebBaseAddress = nullptr;
+    std::uintptr_t affinityMask = 0;
+    std::int32_t basePriority = 0;
+    std::uintptr_t uniqueProcessId = 0;
+    std::uintptr_t inheritedFromUniqueProcessId = 0;
+};
+static_assert(sizeof(ProcessBasicInformation32) == 24);
+
+extern "C" std::int32_t WINAPI NtQueryInformationProcess(HANDLE processHandle, DWORD infoClass,
+                                                         void* info, DWORD infoLength,
+                                                         DWORD* returnLength) {
+    constexpr std::int32_t kStatusSuccess = 0;
+    constexpr std::int32_t kStatusInfoLengthMismatch = static_cast<std::int32_t>(0xc0000004u);
+    constexpr std::int32_t kStatusInvalidInfoClass = static_cast<std::int32_t>(0xc0000003u);
+    constexpr std::int32_t kStatusInvalidHandle = static_cast<std::int32_t>(0xc0000008u);
+    constexpr std::int32_t kStatusPortNotSet = static_cast<std::int32_t>(0xc0000353u);
+    if (returnLength != nullptr) {
+        *returnLength = 0;
+    }
+    const bool isCurrent = processHandle == nullptr || processHandle == GetCurrentProcess();
+    if (!isCurrent) {
+        return kStatusInvalidHandle;
+    }
+    const auto writeValue = [&](const void* source, DWORD size, std::int32_t status) {
+        if (info == nullptr || infoLength < size) {
+            if (returnLength != nullptr) {
+                *returnLength = size;
+            }
+            return kStatusInfoLengthMismatch;
+        }
+        std::memcpy(info, source, size);
+        if (returnLength != nullptr) {
+            *returnLength = size;
+        }
+        return status;
+    };
+    switch (infoClass) {
+    case 0: { // ProcessBasicInformation
+        ProcessBasicInformation32 pbi;
+        pbi.pebBaseAddress = processEnvironmentBlock();
+        std::uintptr_t processMask = 0;
+        std::uintptr_t systemMask = 0;
+        if (GetProcessAffinityMask(GetCurrentProcess(), &processMask, &systemMask)) {
+            pbi.affinityMask = processMask;
+        } else {
+            pbi.affinityMask = 1;
+        }
+        pbi.basePriority = 8;
+        pbi.uniqueProcessId = static_cast<std::uintptr_t>(::getpid());
+        pbi.inheritedFromUniqueProcessId = static_cast<std::uintptr_t>(kFakeLaunchPid);
+        return writeValue(&pbi, sizeof(pbi), kStatusSuccess);
+    }
+    case 7: { // ProcessDebugPort
+        const std::uint32_t value = 0;
+        return writeValue(&value, sizeof(value), kStatusSuccess);
+    }
+    case 0x1e: { // ProcessDebugObjectHandle
+        const std::uint32_t value = 0;
+        return writeValue(&value, sizeof(value), kStatusPortNotSet);
+    }
+    case 0x1f: { // ProcessDebugFlags
+        const std::uint32_t value = 1;
+        return writeValue(&value, sizeof(value), kStatusSuccess);
+    }
+    case 26: { // ProcessWow64Information
+        const std::uint32_t value = 0;
+        return writeValue(&value, sizeof(value), kStatusSuccess);
+    }
+    default:
+        return kStatusInvalidInfoClass;
+    }
+}
+
+extern "C" std::int32_t WINAPI NtQuerySystemInformation(DWORD infoClass, void* buffer,
+                                                        DWORD bufferSize,
+                                                        DWORD* returnLength) {
+    constexpr std::int32_t kStatusSuccess = 0;
+    constexpr std::int32_t kStatusInfoLengthMismatch = static_cast<std::int32_t>(0xc0000004u);
+    constexpr std::int32_t kStatusInvalidInfoClass = static_cast<std::int32_t>(0xc0000003u);
+    constexpr DWORD kSystemProcessInformation = 5;
+    constexpr std::size_t kProcessHeaderSize = 0xb8;
+    if (returnLength != nullptr) {
+        *returnLength = 0;
+    }
+    if (infoClass != kSystemProcessInformation) {
+        return kStatusInvalidInfoClass;
+    }
+
+    std::vector<FakeProcessEntry> entries = fakeProcessEntries();
+    std::vector<std::u16string> names;
+    names.reserve(entries.size());
+    for (const FakeProcessEntry& entry : entries) {
+        std::string path;
+        if (entry.pid == static_cast<DWORD>(::getpid())) {
+            path = toWinSlashes(g_ctx.exePath.string());
+        } else if (entry.pid == kFakeLaunchPid) {
+            path = fakeProcessModulePath(reinterpret_cast<HANDLE>(kFakeLaunchProcessHandle));
+        } else if (entry.pid == kFakeRgscPid) {
+            path = fakeProcessModulePath(reinterpret_cast<HANDLE>(kFakeRgscProcessHandle));
+        }
+        if (path.empty()) {
+            path = entry.name;
+        }
+        names.push_back(utf8ToWide(path));
+    }
+
+    std::vector<std::size_t> recordSizes;
+    recordSizes.reserve(entries.size());
+    std::size_t totalSize = 0;
+    for (const std::u16string& name : names) {
+        std::size_t recordSize =
+            kProcessHeaderSize + (name.size() + 1) * sizeof(char16_t);
+        recordSize = (recordSize + 3u) & ~std::size_t{3u};
+        recordSizes.push_back(recordSize);
+        totalSize += recordSize;
+    }
+    if (returnLength != nullptr) {
+        *returnLength = static_cast<DWORD>(totalSize);
+    }
+    if (buffer == nullptr || bufferSize < totalSize) {
+        return kStatusInfoLengthMismatch;
+    }
+
+    auto* const bytes = static_cast<unsigned char*>(buffer);
+    std::memset(bytes, 0, totalSize);
+    std::size_t offset = 0;
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        unsigned char* const record = bytes + offset;
+        const auto storeRec32 = [&](std::size_t at, std::uint32_t value) {
+            std::memcpy(record + at, &value, sizeof(value));
+        };
+        const auto storeRec16 = [&](std::size_t at, std::uint16_t value) {
+            std::memcpy(record + at, &value, sizeof(value));
+        };
+        storeRec32(0, i + 1 < entries.size() ? static_cast<std::uint32_t>(recordSizes[i]) : 0u);
+        storeRec32(4, 1); // NumberOfThreads
+        storeRec32(0x40, 8); // BasePriority
+        storeRec32(0x44, entries[i].pid); // UniqueProcessId
+        storeRec32(0x48, entries[i].parent); // InheritedFromUniqueProcessId
+        const std::u16string& name = names[i];
+        const std::uint16_t nameBytes = static_cast<std::uint16_t>(name.size() * 2);
+        storeRec16(0x38, nameBytes);
+        storeRec16(0x3a, static_cast<std::uint16_t>(nameBytes + 2));
+        const auto nameAddress = reinterpret_cast<std::uintptr_t>(record + kProcessHeaderSize);
+        storeRec32(0x3c, static_cast<std::uint32_t>(nameAddress));
+        if (!name.empty()) {
+            std::memcpy(record + kProcessHeaderSize, name.data(), name.size() * sizeof(char16_t));
+        }
+        offset += recordSizes[i];
+    }
+    return kStatusSuccess;
+}
+#endif // TODO: Re-enable --launch NtQuery process information support.
 
 extern "C" HANDLE WINAPI LoadLibraryA(const char* name) {
     if (traceApiEnabled()) {
@@ -5680,10 +5926,10 @@ extern "C" DWORD WINAPI SetErrorMode(DWORD mode) {
 }
 
 extern "C" DWORD WINAPI GetSystemDirectoryA(char* buffer, DWORD size) {
-    return copyToBuffer(buffer, size, "C:\\Windows\\System32");
+    return finishPathCopy(buffer, size, "C:\\Windows\\System32");
 }
 extern "C" DWORD WINAPI GetWindowsDirectoryA(char* buffer, DWORD size) {
-    return copyToBuffer(buffer, size, "C:\\Windows");
+    return finishPathCopy(buffer, size, "C:\\Windows");
 }
 
 extern "C" void WINAPI RaiseException(DWORD code, DWORD, DWORD, const void*) {
@@ -5966,6 +6212,7 @@ const std::unordered_map<std::string, void*>& kernel32Table() {
         {"CreateFileMappingA", fnPtr(&CreateFileMappingA)},
         {"CreateFileMappingW", fnPtr(&CreateFileMappingW)},
         {"CreateMutexA", fnPtr(&CreateMutexA)},
+        {"CreateMutexW", fnPtr(&CreateMutexW)},
         {"CreateProcessA", fnPtr(&CreateProcessA)},
         {"CreateProcessW", fnPtr(&CreateProcessW)},
         {"CreateSemaphoreA", fnPtr(&CreateSemaphoreA)},
@@ -6409,6 +6656,12 @@ std::vector<std::pair<std::string, void*>> nativeExportsFor(std::string_view mod
     } else if (module == "ntdll.dll") {
         out.emplace_back("NtQueryPerformanceCounter",
                          reinterpret_cast<void*>(&NtQueryPerformanceCounter));
+#if 0 // TODO: Re-enable --launch NtQuery process information support.
+        out.emplace_back("NtQueryInformationProcess",
+                         reinterpret_cast<void*>(&NtQueryInformationProcess));
+        out.emplace_back("NtQuerySystemInformation",
+                         reinterpret_cast<void*>(&NtQuerySystemInformation));
+#endif
         out.emplace_back("mbstowcs", reinterpret_cast<void*>(&linvx_mbstowcs));
     }
     std::sort(out.begin(), out.end(),
@@ -6961,6 +7214,14 @@ void* resolve(std::string_view dll, const ImportFunction& function) {
         if (function.name && *function.name == "NtQueryPerformanceCounter") {
             return fnPtr(&NtQueryPerformanceCounter);
         }
+#if 0 // TODO: Re-enable --launch NtQuery process information support.
+        if (function.name && *function.name == "NtQueryInformationProcess") {
+            return fnPtr(&NtQueryInformationProcess);
+        }
+        if (function.name && *function.name == "NtQuerySystemInformation") {
+            return fnPtr(&NtQuerySystemInformation);
+        }
+#endif
         if (function.name && *function.name == "RtlGetCurrentPeb") {
             return fnPtr(&RtlGetCurrentPeb);
         }
