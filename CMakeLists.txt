@@ -37,11 +37,11 @@ if(LINVX_ENABLE_LTO AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
 endif()
 
 add_library(linvx_pe32 STATIC src/pe32.cpp src/loader.cpp src/win32.cpp src/teb.cpp src/user32.cpp
-                               src/fs_switch.cpp src/dxvk_native.cpp src/advapi.cpp src/dsound.cpp
-                               src/shlwapi.cpp src/shell32.cpp src/ole32.cpp src/oleaut32.cpp
-                               src/wbem.cpp src/wintrust.cpp src/crypt32.cpp src/mscoree.cpp
-                               src/ddraw.cpp src/keymap.cpp
-                               src/powrprof.cpp src/dinput8.cpp)
+                               src/fs_switch.cpp src/asi.cpp src/dxvk_native.cpp src/advapi.cpp
+                               src/dsound.cpp src/shlwapi.cpp src/shell32.cpp src/ole32.cpp
+                               src/oleaut32.cpp src/wbem.cpp src/wintrust.cpp src/crypt32.cpp
+                               src/mscoree.cpp src/ddraw.cpp src/keymap.cpp src/powrprof.cpp
+                               src/dinput8.cpp)
 set_source_files_properties(src/fs_switch.cpp PROPERTIES COMPILE_OPTIONS "-fno-stack-protector")
 target_include_directories(linvx_pe32 PUBLIC include)
 target_link_libraries(linvx_pe32 PUBLIC ${CMAKE_DL_LIBS})

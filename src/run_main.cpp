@@ -59,96 +59,6 @@ std::string lowerString(std::string text) {
     return text;
 }
 
-void collectAsiDirectory(const std::filesystem::path& directory,
-                         std::vector<std::filesystem::path>& plugins,
-                         std::unordered_set<std::string>& seen) {
-    std::error_code ec;
-    if (!std::filesystem::is_directory(directory, ec)) {
-        return;
-    }
-    std::vector<std::filesystem::path> found;
-    std::filesystem::directory_iterator it(
-        directory, std::filesystem::directory_options::skip_permission_denied, ec);
-    const std::filesystem::directory_iterator end;
-    while (!ec && it != end) {
-        std::error_code entryEc;
-        if (it->is_regular_file(entryEc) &&
-            lowerString(it->path().extension().string()) == ".asi") {
-            found.push_back(std::filesystem::absolute(it->path(), entryEc));
-        }
-        it.increment(ec);
-    }
-    std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) {
-        return lowerString(a.filename().string()) < lowerString(b.filename().string());
-    });
-    for (const auto& path : found) {
-        std::error_code canonicalEc;
-        const std::filesystem::path canonical =
-            std::filesystem::weakly_canonical(path, canonicalEc);
-        const std::string key = (canonicalEc ? path : canonical).string();
-        if (seen.insert(key).second) {
-            plugins.push_back(canonicalEc ? path : canonical);
-        }
-    }
-}
-
-std::vector<std::filesystem::path> discoverAsiPlugins(
-    const std::filesystem::path& exeDir,
-    const std::vector<std::filesystem::path>& extraDirs) {
-    std::vector<std::filesystem::path> plugins;
-    std::unordered_set<std::string> seen;
-    collectAsiDirectory(exeDir, plugins, seen);
-    collectAsiDirectory(exeDir / "scripts", plugins, seen);
-    collectAsiDirectory(exeDir / "plugins", plugins, seen);
-    collectAsiDirectory(exeDir / "update", plugins, seen);
-    for (const auto& dir : extraDirs) {
-        collectAsiDirectory(dir, plugins, seen);
-    }
-    return plugins;
-}
-
-void loadAsiPlugins(linvx::Loader& loader, const std::vector<std::filesystem::path>& plugins) {
-    if (plugins.empty()) {
-        return;
-    }
-    std::error_code cwdEc;
-    const std::filesystem::path originalDir = std::filesystem::current_path(cwdEc);
-    std::unordered_set<const linvx::LoadedImage*> initialized;
-    for (const auto& plugin : plugins) {
-        std::error_code dirEc;
-        if (!plugin.parent_path().empty()) {
-            std::filesystem::current_path(plugin.parent_path(), dirEc);
-        }
-        auto loaded = loader.load(plugin);
-        if (!loaded) {
-            std::fprintf(stderr, "linvx: ASI %s: %s\n", plugin.string().c_str(),
-                         loaded.error().c_str());
-            if (!cwdEc) {
-                std::filesystem::current_path(originalDir, dirEc);
-            }
-            continue;
-        }
-        const linvx::LoadedImage* image = *loaded;
-        printReport(*image);
-        if (initialized.insert(image).second) {
-            linvx::ImportFunction wanted;
-            wanted.name = std::string("InitializeASI");
-            if (const linvx::ExportFunction* found = image->findExport(wanted)) {
-                void* proc = image->atRva(found->rva);
-                (void)linvx::win32::callTitleStdcall(proc, nullptr, 0);
-                std::cout << "linvx: ASI initialized " << plugin.filename().string() << "\n";
-            }
-        }
-        std::cout.flush();
-        if (!cwdEc) {
-            std::filesystem::current_path(originalDir, dirEc);
-        }
-    }
-    if (!cwdEc) {
-        std::filesystem::current_path(originalDir, cwdEc);
-    }
-}
-
 bool pageMappedForSignal(unsigned long addr) {
     unsigned long page = addr & ~4095UL;
     unsigned char vec = 0;
@@ -842,6 +752,7 @@ int main(int argc, char* argv[]) {
         std::cerr << "linvx: " << mainImage.error() << "\n";
         return 1;
     }
+    linvx::win32::configureAsiLoader(loader, exePath, asiEnabled && execute, asiDirs);
     linvx::win32::initProcess();
     if (!loader.runPendingDllMains()) {
         std::cerr << "linvx: DLL initialization failed\n";
@@ -857,10 +768,9 @@ int main(int argc, char* argv[]) {
     }
     startSpatialDiagnostics();
 
-    std::vector<std::filesystem::path> asiPlugins;
     if (asiEnabled) {
-        asiPlugins = discoverAsiPlugins(exePath.parent_path(), asiDirs);
-        std::cout << "linvx: ASI loader enabled (" << asiPlugins.size() << " plugin(s))\n";
+        std::cout << "linvx: ASI loader enabled (" << linvx::win32::asiPluginCount()
+                  << " plugin(s))\n";
     }
 
     void* entry = mainImage.value()->base + mainImage.value()->info.entryPointRva;
@@ -875,14 +785,12 @@ int main(int argc, char* argv[]) {
         std::atomic<bool>* finished = nullptr;
         std::atomic<std::uint32_t>* result = nullptr;
         linvx::Loader* loader = nullptr;
-        std::vector<std::filesystem::path> asiPlugins;
     };
     std::atomic<bool> finished{false};
     std::atomic<std::uint32_t> result{0};
     RunnerContext runnerContext{entry, linvx::win32::allocateTitleStack(16 * 1024 * 1024), &finished,
                                 &result};
     runnerContext.loader = &loader;
-    runnerContext.asiPlugins = std::move(asiPlugins);
 
     pthread_attr_t attr{};
     ::pthread_attr_init(&attr);
@@ -908,9 +816,7 @@ int main(int argc, char* argv[]) {
             linvx::win32::Teb32* teb = linvx::win32::beginWinThreadWithStack(
                 reinterpret_cast<std::uintptr_t>(ctx->stack.top),
                 reinterpret_cast<std::uintptr_t>(ctx->stack.limit));
-            if (ctx->loader != nullptr && !ctx->asiPlugins.empty()) {
-                loadAsiPlugins(*ctx->loader, ctx->asiPlugins);
-            }
+            linvx::win32::asiOnThreadReady();
             ctx->result->store(linvx::win32::callTitleEntry(ctx->entry));
             ctx->finished->store(true);
             linvx::win32::endWinThread(teb);

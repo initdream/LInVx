@@ -119,6 +119,20 @@ constexpr DWORD kErrorModNotFound = 126;
 constexpr DWORD kErrorProcNotFound = 127;
 
 thread_local DWORD g_lastError = 0;
+thread_local int g_asiNotifySuppressed = 0;
+
+void notifyAsiApi(const char* apiName) {
+    if (g_asiNotifySuppressed == 0) {
+        asiNotifyApiCall(apiName);
+    }
+}
+
+struct SuppressAsiNotify {
+    SuppressAsiNotify() { ++g_asiNotifySuppressed; }
+    ~SuppressAsiNotify() { --g_asiNotifySuppressed; }
+    SuppressAsiNotify(const SuppressAsiNotify&) = delete;
+    SuppressAsiNotify& operator=(const SuppressAsiNotify&) = delete;
+};
 
 void syncTebLastError(DWORD error) {
     if (auto* teb = currentTeb(); teb != nullptr) {
@@ -569,22 +583,20 @@ std::optional<std::string> relativeUnderDirectory(const std::string& path,
     return std::nullopt;
 }
 
-// Return the overlaid host path under <game>/update for a path inside the game
-// directory, or empty when no update file overrides it.
-std::string overlayCandidateFor(const std::string& linuxPath) {
-    if (!g_ctx.updateOverlay || g_ctx.exePath.empty() || linuxPath.empty()) {
-        return {};
+std::optional<std::string> overlayRelativePath(const std::string& linuxPath) {
+    if (g_ctx.overlayRoots.empty() || g_ctx.exePath.empty() || linuxPath.empty()) {
+        return std::nullopt;
     }
     std::error_code ec;
     const std::filesystem::path exeDir =
         std::filesystem::absolute(g_ctx.exePath.parent_path(), ec).lexically_normal();
     if (ec || exeDir.empty()) {
-        return {};
+        return std::nullopt;
     }
     const std::filesystem::path base =
         std::filesystem::absolute(std::filesystem::path(linuxPath), ec).lexically_normal();
     if (ec) {
-        return {};
+        return std::nullopt;
     }
     const std::string baseText = base.string();
     std::optional<std::string> relative = relativeUnderDirectory(baseText, exeDir.string());
@@ -597,21 +609,69 @@ std::string overlayCandidateFor(const std::string& linuxPath) {
             relative = relativeUnderDirectory(baseText, canonicalDir.string());
         }
     }
+    return relative;
+}
+
+// Return the overlaid host path for a path inside the game directory, or empty
+// when no overlay layer provides it.
+std::string overlayCandidateFor(const std::string& linuxPath) {
+    const std::optional<std::string> relative = overlayRelativePath(linuxPath);
     if (!relative || relative->empty()) {
         return {};
     }
-    const std::filesystem::path candidate = exeDir / "update" / *relative;
-    const std::string resolved = resolveCaseInsensitive(candidate.string());
-    struct stat st {};
-    if (::stat(resolved.c_str(), &st) == 0) {
-        return resolved;
+    for (const auto& root : g_ctx.overlayRoots) {
+        const std::filesystem::path candidate = root / *relative;
+        const std::string resolved = resolveCaseInsensitive(candidate.string());
+        struct stat st {};
+        if (::stat(resolved.c_str(), &st) == 0) {
+            return resolved;
+        }
     }
     return {};
+}
+
+std::vector<std::string> overlayDirectoriesFor(const std::string& linuxDir) {
+    std::vector<std::string> out;
+    const std::optional<std::string> relative = overlayRelativePath(linuxDir);
+    if (!relative) {
+        return out;
+    }
+    for (const auto& root : g_ctx.overlayRoots) {
+        const std::filesystem::path candidate =
+            relative->empty() ? root : root / *relative;
+        const std::string resolved = resolveCaseInsensitive(candidate.string());
+        struct stat st {};
+        if (::stat(resolved.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+            out.push_back(resolved);
+        }
+    }
+    return out;
 }
 
 std::string resolveOverlayPath(const std::string& linuxPath) {
     std::string overlaid = overlayCandidateFor(linuxPath);
     return overlaid.empty() ? linuxPath : overlaid;
+}
+
+std::vector<std::filesystem::path> normalizeOverlayFolders(
+    const std::vector<std::filesystem::path>& roots) {
+    std::vector<std::filesystem::path> normalized;
+    for (const auto& root : roots) {
+        if (root.empty()) {
+            continue;
+        }
+        std::error_code ec;
+        const std::filesystem::path absolutePath =
+            std::filesystem::absolute(root, ec).lexically_normal();
+        if (ec) {
+            continue;
+        }
+        struct stat st {};
+        if (::stat(absolutePath.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+            normalized.push_back(absolutePath);
+        }
+    }
+    return normalized;
 }
 
 DWORD copyToBuffer(char* buffer, DWORD bufferSize, const std::string& text, bool includeNull = true) {
@@ -1743,6 +1803,7 @@ extern "C" std::int32_t WINAPI NtQueryPerformanceCounter(std::int64_t* counter,
 }
 
 extern "C" void WINAPI Sleep(DWORD milliseconds) {
+    notifyAsiApi("Sleep");
     if (milliseconds == 0) {
         sched_yield();
         return;
@@ -1753,7 +1814,10 @@ extern "C" void WINAPI Sleep(DWORD milliseconds) {
     }
 }
 
-extern "C" DWORD WINAPI GetCurrentProcessId() { return static_cast<DWORD>(::getpid()); }
+extern "C" DWORD WINAPI GetCurrentProcessId() {
+    notifyAsiApi("GetCurrentProcessId");
+    return static_cast<DWORD>(::getpid());
+}
 
 extern "C" DWORD WINAPI GetCurrentThreadId() {
     if (auto* teb = currentTeb(); teb != nullptr && teb->clientId.uniqueThread != 0) {
@@ -2752,6 +2816,7 @@ extern "C" std::size_t WINAPI VirtualQuery(const void* address, MemoryBasicInfor
 // --- synchronization objects ----------------------------------------------------
 
 extern "C" HANDLE WINAPI CreateEventA(void*, BOOL manualReset, BOOL initialState, const char*) {
+    notifyAsiApi("CreateEventA");
     SyncObject* obj = makeSync(SyncObject::Kind::Event);
     obj->manualReset = manualReset != 0;
     obj->word.store(initialState != 0 ? 1u : 0u, std::memory_order_release);
@@ -2760,6 +2825,8 @@ extern "C" HANDLE WINAPI CreateEventA(void*, BOOL manualReset, BOOL initialState
 
 extern "C" HANDLE WINAPI CreateEventW(void*, BOOL manualReset, BOOL initialState,
                                       const std::uint16_t* name) {
+    notifyAsiApi("CreateEventW");
+    SuppressAsiNotify suppress;
     return CreateEventA(nullptr, manualReset, initialState,
                         name == nullptr ? nullptr : toUtf8Ptr(name).c_str());
 }
@@ -3625,6 +3692,7 @@ std::string linuxPathOfFd(int fd) {
 
 extern "C" HANDLE WINAPI CreateFileA(const char* name, DWORD desiredAccess, DWORD, void*,
                                      DWORD creationDisposition, DWORD, HANDLE) {
+    notifyAsiApi("CreateFileA");
     if (name == nullptr) {
         setError(kErrorInvalidParameter);
         return invalidHandle();
@@ -3678,6 +3746,8 @@ extern "C" HANDLE WINAPI CreateFileA(const char* name, DWORD desiredAccess, DWOR
 
 extern "C" HANDLE WINAPI CreateFileW(const std::uint16_t* name, DWORD desiredAccess, DWORD share,
                                      void* security, DWORD disposition, DWORD flags, HANDLE templ) {
+    notifyAsiApi("CreateFileW");
+    SuppressAsiNotify suppress;
     const std::string utf8 = toUtf8Ptr(name);
     return CreateFileA(utf8.c_str(), desiredAccess, share, security, disposition, flags, templ);
 }
@@ -4078,6 +4148,7 @@ extern "C" BOOL WINAPI RemoveDirectoryA(const char* name) {
 }
 
 extern "C" DWORD WINAPI GetFileAttributesA(const char* name) {
+    notifyAsiApi("GetFileAttributesA");
     if (name == nullptr) {
         return 0xffffffffu;
     }
@@ -4093,6 +4164,8 @@ extern "C" DWORD WINAPI GetFileAttributesA(const char* name) {
 }
 
 extern "C" DWORD WINAPI GetFileAttributesW(const std::uint16_t* name) {
+    notifyAsiApi("GetFileAttributesW");
+    SuppressAsiNotify suppress;
     return GetFileAttributesA(toUtf8Ptr(name).c_str());
 }
 
@@ -4323,7 +4396,6 @@ HANDLE findFirst(const std::string& pattern, bool wide, void* data) {
             entries.push_back(exact);
         }
     } else {
-        const std::string overlayDir = overlayCandidateFor(dir);
         std::map<std::string, std::filesystem::path> matched;
         const auto collect = [&](const std::string& directory, bool overrideEntries) {
             std::error_code dirEc;
@@ -4342,8 +4414,9 @@ HANDLE findFirst(const std::string& pattern, bool wide, void* data) {
             }
         };
         collect(dir, false);
-        if (!overlayDir.empty()) {
-            collect(overlayDir, true);
+        const std::vector<std::string> overlayDirs = overlayDirectoriesFor(dir);
+        for (auto it = overlayDirs.rbegin(); it != overlayDirs.rend(); ++it) {
+            collect(*it, true);
         }
         for (auto& [key, path] : matched) {
             (void)key;
@@ -4383,6 +4456,7 @@ BOOL findNext(HANDLE handle, void* data, bool wide) {
 }
 
 extern "C" HANDLE WINAPI FindFirstFileA(const char* pattern, Win32FindDataA* data) {
+    notifyAsiApi("FindFirstFileA");
     if (pattern == nullptr || data == nullptr) {
         setError(kErrorInvalidParameter);
         return invalidHandle();
@@ -4390,6 +4464,7 @@ extern "C" HANDLE WINAPI FindFirstFileA(const char* pattern, Win32FindDataA* dat
     return findFirst(pattern, false, data);
 }
 extern "C" HANDLE WINAPI FindFirstFileW(const std::uint16_t* pattern, Win32FindDataW* data) {
+    notifyAsiApi("FindFirstFileW");
     if (pattern == nullptr || data == nullptr) {
         setError(kErrorInvalidParameter);
         return invalidHandle();
@@ -4398,10 +4473,12 @@ extern "C" HANDLE WINAPI FindFirstFileW(const std::uint16_t* pattern, Win32FindD
 }
 extern "C" HANDLE WINAPI FindFirstFileExW(const std::uint16_t* pattern, int, void* data, int,
                                           void*, DWORD) {
+    notifyAsiApi("FindFirstFileExW");
     if (pattern == nullptr || data == nullptr) {
         setError(kErrorInvalidParameter);
         return invalidHandle();
     }
+    SuppressAsiNotify suppress;
     return FindFirstFileW(pattern, static_cast<Win32FindDataW*>(data));
 }
 extern "C" BOOL WINAPI FindNextFileA(HANDLE handle, Win32FindDataA* data) {
@@ -4429,6 +4506,7 @@ struct FileAttributeDataW {
 };
 
 extern "C" BOOL WINAPI GetFileAttributesExW(const std::uint16_t* name, int, void* data) {
+    notifyAsiApi("GetFileAttributesExW");
     if (name == nullptr || data == nullptr) {
         setError(kErrorInvalidParameter);
         return kFalse;
@@ -4876,6 +4954,7 @@ bool isKnownNativeModule(std::string_view name) {
 }
 
 extern "C" void* WINAPI GetModuleHandleA(const char* name) {
+    notifyAsiApi("GetModuleHandleA");
     void* handle = nullptr;
     if (name == nullptr) {
         handle = moduleHandleFor("");
@@ -4900,6 +4979,8 @@ extern "C" void* WINAPI GetModuleHandleA(const char* name) {
 }
 
 extern "C" void* WINAPI GetModuleHandleW(const std::uint16_t* name) {
+    notifyAsiApi("GetModuleHandleW");
+    SuppressAsiNotify suppress;
     return GetModuleHandleA(name == nullptr ? nullptr : toUtf8Ptr(name).c_str());
 }
 
@@ -5331,6 +5412,7 @@ extern "C" BOOL WINAPI DisableThreadLibraryCalls(HANDLE module) {
 }
 
 extern "C" void* WINAPI GetProcAddress(HANDLE module, const char* procName) {
+    notifyAsiApi("GetProcAddress");
     if (module == nullptr || procName == nullptr) {
         setError(kErrorInvalidParameter);
         return nullptr;
@@ -5365,11 +5447,13 @@ extern "C" void* WINAPI GetProcAddress(HANDLE module, const char* procName) {
 }
 
 extern "C" char* WINAPI GetCommandLineA() {
+    notifyAsiApi("GetCommandLineA");
     static std::string line = g_ctx.commandLine.empty() ? g_ctx.exePath.string() : g_ctx.commandLine;
     return line.data();
 }
 
 extern "C" std::uint16_t* WINAPI GetCommandLineW() {
+    notifyAsiApi("GetCommandLineW");
     static std::u16string line = utf8ToWide(
         g_ctx.commandLine.empty() ? g_ctx.exePath.string() : g_ctx.commandLine);
     return reinterpret_cast<std::uint16_t*>(line.data());
@@ -5415,6 +5499,7 @@ extern "C" std::uint16_t WINAPI QueryDepthSList(volatile std::uintptr_t* list) {
 }
 
 extern "C" void WINAPI GetStartupInfoA(void* startupInfo) {
+    notifyAsiApi("GetStartupInfoA");
     if (startupInfo == nullptr) {
         return;
     }
@@ -5422,7 +5507,11 @@ extern "C" void WINAPI GetStartupInfoA(void* startupInfo) {
     *static_cast<DWORD*>(startupInfo) = 68;
 }
 
-extern "C" void WINAPI GetStartupInfoW(void* startupInfo) { GetStartupInfoA(startupInfo); }
+extern "C" void WINAPI GetStartupInfoW(void* startupInfo) {
+    notifyAsiApi("GetStartupInfoW");
+    SuppressAsiNotify suppress;
+    GetStartupInfoA(startupInfo);
+}
 
 extern "C" int WINAPI GetLocaleInfoA(DWORD, DWORD, char* buffer, int size) {
     return static_cast<int>(copyToBuffer(buffer, static_cast<DWORD>(size), "en-US"));
@@ -5607,6 +5696,7 @@ extern "C" std::size_t WINAPI VirtualQueryEx(HANDLE process, const void* address
 }
 
 extern "C" void WINAPI GetSystemInfo(WinSystemInfo* info) {
+    notifyAsiApi("GetSystemInfo");
     if (info == nullptr) {
         return;
     }
@@ -5642,6 +5732,7 @@ extern "C" void WINAPI GetLocalTime(WinSystemTime* out) {
 }
 
 extern "C" void WINAPI GetSystemTimeAsFileTime(std::uint64_t* out) {
+    notifyAsiApi("GetSystemTimeAsFileTime");
     if (out == nullptr) return;
     struct timespec ts {};
     clock_gettime(CLOCK_REALTIME, &ts);
@@ -6609,6 +6700,11 @@ void* trackTitleAlloc(void* ptr) { return trackAlloc(ptr); }
 bool releaseTitleAlloc(void* ptr) { return releaseTracked(ptr); }
 
 void init(Context context) { g_ctx = std::move(context); }
+
+void setOverlayFolders(std::vector<std::filesystem::path> roots) {
+    g_ctx.overlayRoots = normalizeOverlayFolders(roots);
+    g_ctx.updateOverlay = !g_ctx.overlayRoots.empty();
+}
 
 Context* contextPtr() { return &g_ctx; }
 

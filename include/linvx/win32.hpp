@@ -25,6 +25,7 @@ struct Context {
     bool useSdlWindows = false; // CreateWindowEx makes a real SDL window (HWND)
     bool windowed = false; // --windowed: normal SDL window instead of borderless desktop fullscreen
     bool updateOverlay = false; // serve read-only files from <exe dir>/update over the game tree
+    std::vector<std::filesystem::path> overlayRoots; // higher priority first
     // TODO: Re-enable --launch support (fake Launch<exe>.exe parent process)
     // once the launcher-compatibility path is revisited.
     // bool fakeLauncher = false; // --launch: report a Launch<exe>.exe parent process
@@ -32,6 +33,13 @@ struct Context {
 };
 
 void init(Context context);
+void configureAsiLoader(Loader& loader, const std::filesystem::path& exePath, bool requested,
+                        const std::vector<std::filesystem::path>& extraDirs);
+std::size_t asiPluginCount();
+void asiOnThreadReady();
+void asiNotifyApiCall(const char* apiName);
+std::uint32_t currentTitleReturnAddress();
+void setOverlayFolders(std::vector<std::filesystem::path> roots);
 
 // Shared access to the active context (used by teb.cpp).
 Context* contextPtr();

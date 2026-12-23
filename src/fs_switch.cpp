@@ -162,6 +162,14 @@ extern "C" __attribute__((used)) void* linvx_lookup_entry(std::uint32_t tid) {
     return entry;
 }
 
+std::uint32_t currentTitleReturnAddress() {
+    HostFsEntry* entry = g_hostFsEntry;
+    if (entry == nullptr || entry->depth == 0 || entry->depth > kMaxNestDepth) {
+        return 0;
+    }
+    return entry->frames[entry->depth - 1].savedRet;
+}
+
 #ifdef LINVX_FREEZE_DIAGNOSTICS
 // Diagnostic helper: original title return address of the innermost active
 // title->native call on this thread (0 when called from native code).
