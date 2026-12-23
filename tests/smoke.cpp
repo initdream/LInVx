@@ -36,6 +36,14 @@ HANDLE WINAPI CreateFileA(const char*, DWORD, DWORD, void*, DWORD, DWORD, HANDLE
 BOOL WINAPI WriteFile(HANDLE, const void*, DWORD, DWORD*, void*);
 BOOL WINAPI ReadFile(HANDLE, void*, DWORD, DWORD*, void*);
 BOOL WINAPI CloseHandle(HANDLE);
+DWORD WINAPI GetPrivateProfileStringA(const char*, const char*, const char*, char*, DWORD,
+                                      const char*);
+DWORD WINAPI GetPrivateProfileStringW(const std::uint16_t*, const std::uint16_t*,
+                                      const std::uint16_t*, std::uint16_t*, DWORD,
+                                      const std::uint16_t*);
+BOOL WINAPI WritePrivateProfileStringA(const char*, const char*, const char*, const char*);
+BOOL WINAPI WritePrivateProfileStringW(const std::uint16_t*, const std::uint16_t*,
+                                       const std::uint16_t*, const std::uint16_t*);
 DWORD WINAPI TlsAlloc();
 BOOL WINAPI TlsFree(DWORD);
 BOOL WINAPI TlsSetValue(DWORD, void*);
@@ -624,6 +632,77 @@ int main() {
         CHECK(ci != nullptr && ci != reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(-1)));
         CHECK(CloseHandle(ci) == 1);
         std::filesystem::remove_all("/tmp/linvx-case", ec);
+    }
+
+    // INI profile writes: update, create, delete, preserve comments/newlines, and wide round-trip.
+    {
+        const char* iniPath = "/tmp/linvx-smoke.ini";
+        std::filesystem::remove(iniPath);
+        FILE* raw = std::fopen(iniPath, "wb");
+        CHECK(raw != nullptr);
+        if (raw != nullptr) {
+            std::fputs("; top comment\r\n[MAIN]\r\nSkipIntro = 1\r\nKeep = yes\r\n\r\n"
+                       "[SHADOWS]\r\nShadow = 2\r\n",
+                       raw);
+            std::fclose(raw);
+        }
+        CHECK(WritePrivateProfileStringA("main", "SkipIntro", "0", iniPath) == 1);
+        CHECK(WritePrivateProfileStringA("SHADOWS", "NewKey", "abc", iniPath) == 1);
+        CHECK(WritePrivateProfileStringA("NEW", "X", "y", iniPath) == 1);
+        char iniBuffer[64]{};
+        GetPrivateProfileStringA("MAIN", "SkipIntro", "fallback", iniBuffer, sizeof(iniBuffer),
+                                 iniPath);
+        CHECK(std::string(iniBuffer) == "0");
+        GetPrivateProfileStringA("MAIN", "Keep", "fallback", iniBuffer, sizeof(iniBuffer),
+                                 iniPath);
+        CHECK(std::string(iniBuffer) == "yes");
+        GetPrivateProfileStringA("SHADOWS", "NewKey", "fallback", iniBuffer, sizeof(iniBuffer),
+                                 iniPath);
+        CHECK(std::string(iniBuffer) == "abc");
+        CHECK(WritePrivateProfileStringA("MAIN", "Empty", "", iniPath) == 1);
+        GetPrivateProfileStringA("MAIN", "Empty", "fallback", iniBuffer, sizeof(iniBuffer),
+                                 iniPath);
+        CHECK(iniBuffer[0] == '\0');
+        CHECK(WritePrivateProfileStringA("SHADOWS", "NewKey", nullptr, iniPath) == 1);
+        GetPrivateProfileStringA("SHADOWS", "NewKey", "fallback", iniBuffer,
+                                 sizeof(iniBuffer), iniPath);
+        CHECK(std::string(iniBuffer) == "fallback");
+        CHECK(WritePrivateProfileStringA("NEW", nullptr, nullptr, iniPath) == 1);
+        GetPrivateProfileStringA("NEW", "X", "fallback", iniBuffer, sizeof(iniBuffer), iniPath);
+        CHECK(std::string(iniBuffer) == "fallback");
+
+        FILE* verify = std::fopen(iniPath, "rb");
+        CHECK(verify != nullptr);
+        if (verify != nullptr) {
+            std::string contents;
+            char chunk[256];
+            std::size_t n = 0;
+            while ((n = std::fread(chunk, 1, sizeof(chunk), verify)) != 0) {
+                contents.append(chunk, n);
+            }
+            std::fclose(verify);
+            CHECK(contents.find("; top comment\r\n") != std::string::npos);
+            CHECK(contents.find("[MAIN]\r\n") != std::string::npos);
+            CHECK(contents.find("[NEW]") == std::string::npos);
+            CHECK(contents.find("NewKey") == std::string::npos);
+        }
+
+        const char* widePath = "/tmp/linvx-smoke-wide.ini";
+        std::filesystem::remove(widePath);
+        CHECK(WritePrivateProfileStringW(
+                  reinterpret_cast<const std::uint16_t*>(u"WIDE"),
+                  reinterpret_cast<const std::uint16_t*>(u"Text"),
+                  reinterpret_cast<const std::uint16_t*>(u"h\u00e9llo"),
+                  reinterpret_cast<const std::uint16_t*>(u"/tmp/linvx-smoke-wide.ini")) == 1);
+        std::uint16_t wideBuffer[32]{};
+        GetPrivateProfileStringW(
+            reinterpret_cast<const std::uint16_t*>(u"WIDE"),
+            reinterpret_cast<const std::uint16_t*>(u"Text"),
+            reinterpret_cast<const std::uint16_t*>(u"fallback"), wideBuffer, 32,
+            reinterpret_cast<const std::uint16_t*>(u"/tmp/linvx-smoke-wide.ini"));
+        CHECK(std::u16string(reinterpret_cast<const char16_t*>(wideBuffer)) == u"h\u00e9llo");
+        std::filesystem::remove(widePath);
+        std::filesystem::remove(iniPath);
     }
 
     // TLS: index 0 reserved, LastError cleared on read, generation checked.

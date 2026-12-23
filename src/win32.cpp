@@ -5897,7 +5897,16 @@ std::optional<std::string> readIniValue(const std::string& fileName, const std::
         return std::nullopt;
     }
     std::string line, currentSection;
+    bool firstLine = true;
     while (std::getline(file, line)) {
+        if (firstLine) {
+            firstLine = false;
+            if (line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF &&
+                static_cast<unsigned char>(line[1]) == 0xBB &&
+                static_cast<unsigned char>(line[2]) == 0xBF) {
+                line.erase(0, 3);
+            }
+        }
         const std::string trimmed = trimCopy(line);
         if (trimmed.empty() || trimmed[0] == ';' || trimmed[0] == '#') {
             continue;
@@ -5926,6 +5935,186 @@ std::optional<std::string> readIniValue(const std::string& fileName, const std::
     return std::nullopt;
 }
 
+struct IniDocument {
+    std::vector<std::string> lines;
+    std::string newline = "\n";
+    bool bom = false;
+};
+
+bool parseIniSectionName(const std::string& line, std::string& name) {
+    const std::string trimmed = trimCopy(line);
+    if (trimmed.empty() || trimmed[0] == ';' || trimmed[0] == '#') {
+        return false;
+    }
+    if (trimmed.front() != '[') {
+        return false;
+    }
+    const std::size_t close = trimmed.find(']');
+    if (close == std::string::npos) {
+        return false;
+    }
+    name = trimCopy(trimmed.substr(1, close - 1));
+    return true;
+}
+
+bool loadIniDocument(const std::string& linuxPath, IniDocument& document) {
+    std::ifstream file(linuxPath, std::ios::binary);
+    if (!file) {
+        setErrorFromErrno();
+        return false;
+    }
+    std::string content;
+    char chunk[4096];
+    while (file) {
+        file.read(chunk, sizeof(chunk));
+        content.append(chunk, static_cast<std::size_t>(file.gcount()));
+    }
+    if (!file.eof()) {
+        setErrorFromErrno();
+        return false;
+    }
+    if (content.size() >= 3 && static_cast<unsigned char>(content[0]) == 0xEF &&
+        static_cast<unsigned char>(content[1]) == 0xBB &&
+        static_cast<unsigned char>(content[2]) == 0xBF) {
+        document.bom = true;
+        content.erase(0, 3);
+    }
+    const std::size_t firstLf = content.find('\n');
+    if (firstLf != std::string::npos && firstLf > 0 && content[firstLf - 1] == '\r') {
+        document.newline = "\r\n";
+    }
+    std::size_t start = 0;
+    while (start < content.size()) {
+        const std::size_t lf = content.find('\n', start);
+        const std::size_t end = lf == std::string::npos ? content.size() : lf;
+        std::string line = content.substr(start, end - start);
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        document.lines.push_back(std::move(line));
+        if (lf == std::string::npos) {
+            break;
+        }
+        start = lf + 1;
+    }
+    return true;
+}
+
+bool saveIniDocument(const std::string& linuxPath, const IniDocument& document) {
+    std::string content;
+    if (document.bom) {
+        content += "\xEF\xBB\xBF";
+    }
+    for (const std::string& line : document.lines) {
+        content += line;
+        content += document.newline;
+    }
+    std::ofstream file(linuxPath, std::ios::binary | std::ios::trunc);
+    if (!file) {
+        setErrorFromErrno();
+        return false;
+    }
+    if (!content.empty()) {
+        file.write(content.data(), static_cast<std::streamsize>(content.size()));
+    }
+    file.flush();
+    if (!file) {
+        setErrorFromErrno();
+        return false;
+    }
+    return true;
+}
+
+bool updateIniValue(const std::string& linuxPath, const std::string* section,
+                    const std::string* key, const std::string* value) {
+    IniDocument document;
+    std::error_code ec;
+    const bool exists = std::filesystem::exists(linuxPath, ec);
+    if (ec) {
+        setErrorFromErrno();
+        return false;
+    }
+    if (exists) {
+        if (!std::filesystem::is_regular_file(linuxPath, ec) || ec) {
+            setError(5); // ERROR_ACCESS_DENIED
+            return false;
+        }
+        if (!loadIniDocument(linuxPath, document)) {
+            return false;
+        }
+    }
+
+    const std::string wantedSection = lower(*section);
+    const bool deleteSection = key == nullptr;
+    const std::string wantedKey = key == nullptr ? std::string() : lower(*key);
+
+    bool sectionFound = false;
+    std::size_t sectionHeader = 0;
+    std::size_t sectionEnd = document.lines.size();
+    for (std::size_t i = 0; i < document.lines.size(); ++i) {
+        std::string name;
+        if (!parseIniSectionName(document.lines[i], name)) {
+            continue;
+        }
+        if (sectionFound) {
+            sectionEnd = i;
+            break;
+        }
+        if (lower(name) == wantedSection) {
+            sectionFound = true;
+            sectionHeader = i;
+        }
+    }
+
+    if (!sectionFound) {
+        if (deleteSection || value == nullptr) {
+            return true;
+        }
+        document.lines.push_back("[" + *section + "]");
+        document.lines.push_back(*key + "=" + *value);
+        return saveIniDocument(linuxPath, document);
+    }
+
+    if (deleteSection) {
+        document.lines.erase(document.lines.begin() + static_cast<std::ptrdiff_t>(sectionHeader),
+                             document.lines.begin() + static_cast<std::ptrdiff_t>(sectionEnd));
+        return saveIniDocument(linuxPath, document);
+    }
+
+    std::size_t keyLine = document.lines.size();
+    for (std::size_t i = sectionHeader + 1; i < sectionEnd; ++i) {
+        const std::string trimmed = trimCopy(document.lines[i]);
+        if (trimmed.empty() || trimmed[0] == ';' || trimmed[0] == '#') {
+            continue;
+        }
+        const std::size_t eq = trimmed.find('=');
+        if (eq == std::string::npos) {
+            continue;
+        }
+        if (lower(trimCopy(trimmed.substr(0, eq))) == wantedKey) {
+            keyLine = i;
+            break;
+        }
+    }
+
+    if (value == nullptr) {
+        if (keyLine == document.lines.size()) {
+            return true;
+        }
+        document.lines.erase(document.lines.begin() + static_cast<std::ptrdiff_t>(keyLine));
+        return saveIniDocument(linuxPath, document);
+    }
+
+    const std::string newLine = *key + "=" + *value;
+    if (keyLine != document.lines.size()) {
+        document.lines[keyLine] = newLine;
+    } else {
+        document.lines.insert(document.lines.begin() + static_cast<std::ptrdiff_t>(sectionEnd),
+                              newLine);
+    }
+    return saveIniDocument(linuxPath, document);
+}
+
 } // namespace
 
 
@@ -5952,12 +6141,14 @@ extern "C" DWORD WINAPI GetPrivateProfileStringA(const char* section, const char
                                                  const char* defaultValue, char* buffer,
                                                  DWORD bufferSize, const char* fileName) {
     std::string value;
+    bool foundValue = false;
     if (section != nullptr && key != nullptr && fileName != nullptr) {
         if (const auto found = readIniValue(fileName, section, key)) {
             value = *found;
+            foundValue = true;
         }
     }
-    if (value.empty() && defaultValue != nullptr) {
+    if (!foundValue && defaultValue != nullptr) {
         value = defaultValue;
     }
     if (buffer == nullptr || bufferSize == 0) {
@@ -5975,12 +6166,14 @@ extern "C" DWORD WINAPI GetPrivateProfileStringW(const std::uint16_t* section,
                                                  std::uint16_t* buffer, DWORD bufferChars,
                                                  const std::uint16_t* fileName) {
     std::string value;
+    bool foundValue = false;
     if (section != nullptr && key != nullptr && fileName != nullptr) {
         if (const auto found = readIniValue(toUtf8Ptr(fileName), toUtf8Ptr(section), toUtf8Ptr(key))) {
             value = *found;
+            foundValue = true;
         }
     }
-    if (value.empty() && defaultValue != nullptr) {
+    if (!foundValue && defaultValue != nullptr) {
         value = toUtf8Ptr(defaultValue);
     }
     const std::u16string wide = utf8ToWide(value);
@@ -5996,15 +6189,63 @@ extern "C" DWORD WINAPI GetPrivateProfileStringW(const std::uint16_t* section,
 
 extern "C" BOOL WINAPI WritePrivateProfileStringA(const char* section, const char* key,
                                                   const char* value, const char* fileName) {
-    (void)section; (void)key; (void)value; (void)fileName;
-    setError(2); // rewriting INI files is not implemented yet
-    return kFalse;
+    if (fileName == nullptr || fileName[0] == '\0') {
+        setError(kErrorInvalidParameter);
+        return kFalse;
+    }
+    if (section == nullptr) {
+        if (key == nullptr && value == nullptr) {
+            return kTrue; // flush cached profile data; nothing is cached here
+        }
+        setError(kErrorInvalidParameter);
+        return kFalse;
+    }
+    const std::string linuxPath = winPathToLinux(fileName);
+    if (linuxPath.empty()) {
+        setError(2); // ERROR_FILE_NOT_FOUND
+        return kFalse;
+    }
+    std::optional<std::string> keyStorage;
+    std::optional<std::string> valueStorage;
+    if (key != nullptr) {
+        keyStorage = key;
+    }
+    if (value != nullptr) {
+        valueStorage = value;
+    }
+    const std::string sectionStorage = section;
+    if (!updateIniValue(linuxPath, &sectionStorage, key == nullptr ? nullptr : &*keyStorage,
+                        value == nullptr ? nullptr : &*valueStorage)) {
+        return kFalse;
+    }
+    return kTrue;
 }
 
-extern "C" BOOL WINAPI WritePrivateProfileStringW(const std::uint16_t*, const std::uint16_t*,
-                                                  const std::uint16_t*, const std::uint16_t*) {
-    setError(2);
-    return kFalse;
+extern "C" BOOL WINAPI WritePrivateProfileStringW(const std::uint16_t* section,
+                                                  const std::uint16_t* key,
+                                                  const std::uint16_t* value,
+                                                  const std::uint16_t* fileName) {
+    if (fileName == nullptr) {
+        setError(kErrorInvalidParameter);
+        return kFalse;
+    }
+    const std::string fileNameUtf8 = toUtf8Ptr(fileName);
+    std::optional<std::string> sectionStorage;
+    std::optional<std::string> keyStorage;
+    std::optional<std::string> valueStorage;
+    if (section != nullptr) {
+        sectionStorage = toUtf8Ptr(section);
+    }
+    if (key != nullptr) {
+        keyStorage = toUtf8Ptr(key);
+    }
+    if (value != nullptr) {
+        valueStorage = toUtf8Ptr(value);
+    }
+    return WritePrivateProfileStringA(
+        sectionStorage ? sectionStorage->c_str() : nullptr,
+        keyStorage ? keyStorage->c_str() : nullptr,
+        valueStorage ? valueStorage->c_str() : nullptr, fileNameUtf8.c_str());
 }
 
 // --- misc / process ---------------------------------------------------------------------
